@@ -1,0 +1,58 @@
+// nucleo-imu-filter: toolchain bring-up.
+// Blinks LD2 and prints a heartbeat over the ST-LINK virtual COM port (115200 8N1) from two FreeRTOS tasks.
+
+#include <cstdint>
+
+#include "FreeRTOS.h"
+#include "board.hpp"
+#include "console.hpp"
+#include "stm32f4xx.h"
+#include "task.h"
+
+namespace {
+
+constexpr UBaseType_t kBlinkPriority = tskIDLE_PRIORITY + 1;
+constexpr UBaseType_t kHeartbeatPriority = tskIDLE_PRIORITY + 1;
+
+void blink_task(void*) {
+    TickType_t wake = xTaskGetTickCount();
+    for (;;) {
+        bsp::led::toggle();
+        xTaskDelayUntil(&wake, pdMS_TO_TICKS(500));
+    }
+}
+
+void heartbeat_task(void*) {
+    TickType_t wake = xTaskGetTickCount();
+    for (uint32_t n = 0;; ++n) {
+        xTaskDelayUntil(&wake, pdMS_TO_TICKS(1000));
+        const double uptime_s = static_cast<double>(xTaskGetTickCount()) / configTICK_RATE_HZ;
+        console::print("[%4lu] uptime %8.3f s | free heap %u B | stack headroom %lu words\n",
+                       static_cast<unsigned long>(n), uptime_s,
+                       static_cast<unsigned>(xPortGetFreeHeapSize()),
+                       static_cast<unsigned long>(uxTaskGetStackHighWaterMark(nullptr)));
+    }
+}
+
+}  // namespace
+
+int main() {
+    NVIC_SetPriorityGrouping(0);  // all priority bits are preemption priority (required by FreeRTOS)
+    bsp::clock::init();
+    bsp::led::init();
+    bsp::uart::init(115200);
+    console::init();
+
+    console::print("\nnucleo-imu-filter | SYSCLK %lu Hz | FreeRTOS %s\n",
+                   static_cast<unsigned long>(SystemCoreClock), tskKERNEL_VERSION_NUMBER);
+
+    BaseType_t ok = xTaskCreate(blink_task, "blink", configMINIMAL_STACK_SIZE, nullptr, kBlinkPriority, nullptr);
+    configASSERT(ok == pdPASS);
+    ok = xTaskCreate(heartbeat_task, "heartbeat", 512, nullptr, kHeartbeatPriority, nullptr);
+    configASSERT(ok == pdPASS);
+
+    vTaskStartScheduler();  // does not return unless the idle/timer tasks cannot be created
+    configASSERT(false);
+    for (;;) {
+    }
+}
