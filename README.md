@@ -24,11 +24,13 @@ cmake --build --preset debug --target flash
 screen /dev/cu.usbmodem* 115200      # ST-LINK virtual COM port; quit with Ctrl-A K
 ```
 
-The bring-up program blinks LD2 (PA5) at 1 Hz and prints a heartbeat once a second:
+The bring-up program blinks LD2 (PA5) at 1 Hz and prints a heartbeat once a second. Serial output is
+queued in a 2 KiB ring buffer and sent by DMA, so a print returns in microseconds; lines that do not
+fit are dropped whole and counted.
 
 ```
 nucleo-imu-filter | SYSCLK 100000000 Hz | FreeRTOS V11.3.3
-[   0] uptime    1.000 s | free heap ... B | stack headroom ... words
+[   0] uptime    1.000 s | free heap ... B | stack headroom ... words | last print ... us | dropped 0 B
 ```
 
 ## Debug

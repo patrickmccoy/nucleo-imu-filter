@@ -11,7 +11,7 @@ namespace {
 
 [[noreturn]] void fatal(const char* msg) {
     taskDISABLE_INTERRUPTS();
-    bsp::uart::write(msg, std::strlen(msg));  // polled, works with interrupts off
+    bsp::uart::write_blocking(msg, std::strlen(msg));  // drains queued output first, works with interrupts off
     bsp::led::set(true);
     __asm volatile("bkpt #0");  // halts here when a debugger is attached
     for (;;) {

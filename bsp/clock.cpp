@@ -41,3 +41,15 @@ void init() {
 }
 
 }  // namespace bsp::clock
+
+namespace bsp::cycles {
+
+void init() {
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
+
+uint32_t now() { return DWT->CYCCNT; }
+
+}  // namespace bsp::cycles

@@ -1,13 +1,12 @@
-// Thread-safe formatted output to the ST-LINK virtual COM port.
+// Formatted output to the ST-LINK virtual COM port.
 #pragma once
 
 namespace console {
 
-// Create the output mutex. Call once from main() before starting the scheduler.
-void init();
-
 // printf-style output (supports %f). Lines are truncated at 255 characters.
-// Usable before the scheduler starts and from any task, but not from ISRs.
-void print(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+// Formats on the caller's stack, then queues the bytes for DMA transmission and returns
+// without waiting. If the transmit buffer is full the whole line is dropped (see
+// bsp::uart::dropped_bytes()) and false is returned. Not for ISRs: %f allocates.
+bool print(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
 }  // namespace console

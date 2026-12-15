@@ -1,5 +1,6 @@
 // nucleo-imu-filter: toolchain bring-up.
-// Blinks LD2 and prints a heartbeat over the ST-LINK virtual COM port (115200 8N1) from two FreeRTOS tasks.
+// Blinks LD2 and prints a heartbeat over the ST-LINK virtual COM port (115200 8N1, DMA transmit)
+// from two FreeRTOS tasks. The heartbeat reports how long the previous print call took.
 
 #include <cstdint>
 
@@ -24,13 +25,19 @@ void blink_task(void*) {
 
 void heartbeat_task(void*) {
     TickType_t wake = xTaskGetTickCount();
+    uint32_t last_print_cycles = 0;
     for (uint32_t n = 0;; ++n) {
         xTaskDelayUntil(&wake, pdMS_TO_TICKS(1000));
         const double uptime_s = static_cast<double>(xTaskGetTickCount()) / configTICK_RATE_HZ;
-        console::print("[%4lu] uptime %8.3f s | free heap %u B | stack headroom %lu words\n",
+        const uint32_t t0 = bsp::cycles::now();
+        console::print("[%4lu] uptime %8.3f s | free heap %u B | stack headroom %lu words | "
+                       "last print %lu us | dropped %lu B\n",
                        static_cast<unsigned long>(n), uptime_s,
                        static_cast<unsigned>(xPortGetFreeHeapSize()),
-                       static_cast<unsigned long>(uxTaskGetStackHighWaterMark(nullptr)));
+                       static_cast<unsigned long>(uxTaskGetStackHighWaterMark(nullptr)),
+                       static_cast<unsigned long>(bsp::cycles::to_us(last_print_cycles)),
+                       static_cast<unsigned long>(bsp::uart::dropped_bytes()));
+        last_print_cycles = bsp::cycles::now() - t0;
     }
 }
 
@@ -39,9 +46,9 @@ void heartbeat_task(void*) {
 int main() {
     NVIC_SetPriorityGrouping(0);  // all priority bits are preemption priority (required by FreeRTOS)
     bsp::clock::init();
+    bsp::cycles::init();
     bsp::led::init();
     bsp::uart::init(115200);
-    console::init();
 
     console::print("\nnucleo-imu-filter | SYSCLK %lu Hz | FreeRTOS %s\n",
                    static_cast<unsigned long>(SystemCoreClock), tskKERNEL_VERSION_NUMBER);
