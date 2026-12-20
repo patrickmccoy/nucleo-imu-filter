@@ -43,6 +43,26 @@ void flush();
 uint32_t dropped_bytes();
 }  // namespace uart
 
+// I2C1 master on PB8 (SCL, Arduino D15) / PB9 (SDA, Arduino D14). Polled and blocking,
+// with a timeout on every step. Not thread-safe: one caller at a time.
+namespace i2c {
+enum class Status : uint8_t { Ok, Nack, Timeout, BusError, ArbitrationLost, BusStuck };
+const char* to_string(Status s);
+
+enum class Speed : uint32_t { Standard100k = 100'000, Fast400k = 400'000 };
+
+// Frees a bus left mid-transfer by a reset (up to 9 SCL pulses), then enables the peripheral.
+// Returns BusStuck if SDA is still held low afterwards.
+Status init(Speed speed);
+
+// True if a device acknowledges `addr` (7-bit).
+bool probe(uint8_t addr);
+
+// Register access: write `reg`, then read or write `len` bytes (register auto-increment is device-specific).
+Status read_regs(uint8_t addr, uint8_t reg, uint8_t* data, std::size_t len);
+Status write_regs(uint8_t addr, uint8_t reg, const uint8_t* data, std::size_t len);
+}  // namespace i2c
+
 // DWT cycle counter (100 MHz): for timing code. Wraps every ~43 s; subtract as uint32_t.
 namespace cycles {
 void init();

@@ -7,6 +7,7 @@
 #include "FreeRTOS.h"
 #include "board.hpp"
 #include "console.hpp"
+#include "i2c_scan.hpp"
 #include "stm32f4xx.h"
 #include "task.h"
 
@@ -52,6 +53,7 @@ int main() {
 
     console::print("\nnucleo-imu-filter | SYSCLK %lu Hz | FreeRTOS %s\n",
                    static_cast<unsigned long>(SystemCoreClock), tskKERNEL_VERSION_NUMBER);
+    i2c_scan();
 
     BaseType_t ok = xTaskCreate(blink_task, "blink", configMINIMAL_STACK_SIZE, nullptr, kBlinkPriority, nullptr);
     configASSERT(ok == pdPASS);

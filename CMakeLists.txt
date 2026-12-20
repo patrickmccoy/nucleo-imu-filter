@@ -58,10 +58,12 @@ set(LINKER_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/bsp/STM32F411RETx_FLASH.ld)
 add_executable(firmware
     bsp/clock.cpp
     bsp/gpio.cpp
+    bsp/i2c.cpp
     bsp/uart.cpp
     bsp/syscalls.c
     src/main.cpp
     src/console.cpp
+    src/i2c_scan.cpp
     src/rtos_hooks.cpp
     src/cpp_runtime.cpp)
 set_target_properties(firmware PROPERTIES OUTPUT_NAME nucleo-imu-filter)
