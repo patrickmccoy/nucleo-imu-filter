@@ -1,11 +1,16 @@
 #include "sensor_task.hpp"
 
+#include <atomic>
 #include <cmath>
 
 #include "board.hpp"
+#include "calibration.hpp"
+#include "calibration_data.hpp"
 #include "console.hpp"
 #include "drivers/icm20948.hpp"
+#include "log_protocol.hpp"
 #include "task.h"
+#include "telemetry.hpp"
 
 namespace {
 
@@ -13,6 +18,7 @@ TaskHandle_t g_task = nullptr;
 volatile uint32_t g_edge_us = 0;      // written by the ISR, read by the task
 volatile uint32_t g_int_glitches = 0;  // edges rejected by the ISR
 uint32_t g_min_edge_spacing_us = 0;    // set before the interrupt is enabled
+std::atomic<bool> g_gyro_cal_requested{false};
 
 // Data-ready ISR callback: record the edge time, wake the task. The notification value counts
 // edges, so the task can tell when it fell behind by a sample or more.
@@ -46,6 +52,9 @@ constexpr uint8_t kRateDivider = kFastBus ? 1 : 4;  // 562.5 Hz : 225 Hz
 constexpr float kRadToDeg = 180.0f / 3.14159265358979f;
 constexpr uint32_t kStatsPeriodUs = 1'000'000;
 constexpr uint32_t kMaxConsecutiveErrors = 10;
+constexpr float kGyroBiasWindowS = 2.0f;
+constexpr uint32_t kGyroBiasMaxTries = 5;   // windows before giving up (10 s)
+constexpr float kMagRateWarnHz = 110.0f;    // the AK09916 runs at 100 Hz; more means duplicates
 
 struct Stats {
     uint32_t samples = 0;
@@ -58,6 +67,84 @@ struct Stats {
     uint32_t dt_min_us = UINT32_MAX;
     uint32_t dt_max_us = 0;
 };
+
+// Gyro bias, measured at rest at boot and on request.
+struct GyroBias {
+    cal::GyroBiasEstimator estimator;
+    cal::Vec3 bias{};
+    bool valid = false;
+    bool measuring = false;
+    uint32_t tries = 0;
+
+    void start(float rate_hz) {
+        estimator.start(static_cast<uint32_t>(rate_hz * kGyroBiasWindowS));
+        measuring = true;
+        tries = 0;
+        console::print("gyro bias: measuring, keep the board still for %.0f s\n", d(kGyroBiasWindowS));
+    }
+
+    void add(const cal::Vec3& gyro, const cal::Vec3& accel) {
+        const auto r = estimator.add(gyro, accel);
+        if (r == cal::GyroBiasEstimator::Result::Collecting) {
+            return;
+        }
+        if (r == cal::GyroBiasEstimator::Result::Done) {
+            bias = estimator.bias();
+            valid = true;
+            measuring = false;
+            console::print("gyro bias: %.3f %.3f %.3f dps (noise %.3f dps, %.3f m/s2)\n", d(bias[0] * kRadToDeg),
+                           d(bias[1] * kRadToDeg), d(bias[2] * kRadToDeg), d(estimator.last_gyro_std() * kRadToDeg),
+                           d(estimator.last_accel_std()));
+            return;
+        }
+        console::print("gyro bias: board is moving (%.2f dps, %.3f m/s2 spread); keep it still\n",
+                       d(estimator.last_gyro_std() * kRadToDeg), d(estimator.last_accel_std()));
+        if (++tries >= kGyroBiasMaxTries) {
+            measuring = false;
+            console::print("gyro bias: gave up; %s. Send 'cal gyro' when the board is still\n",
+                           valid ? "keeping the previous bias" : "using zero bias");
+        }
+    }
+};
+
+cal::Vec3 sub(const cal::Vec3& a, const cal::Vec3& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
+
+void send_info(const drivers::Icm20948& imu, const GyroBias& gb) {
+    logproto::InfoPayload p{};
+    p.version = logproto::kProtocolVersion;
+    p.imu_id = logproto::kImuIdIcm20948;
+    p.gyro_bias_valid = gb.valid ? 1 : 0;
+    p.imu_rate_hz = imu.output_rate_hz();
+    p.accel_scale = imu.accel_scale();
+    p.gyro_scale = imu.gyro_scale();
+    p.mag_scale = drivers::Icm20948::kMagScale;
+    p.temp_scale = drivers::Icm20948::kTempScale;
+    p.temp_offset = drivers::Icm20948::kTempOffset;
+    for (int i = 0; i < 3; ++i) {
+        p.gyro_bias[i] = gb.bias[i];
+    }
+    (void)telemetry::send(logproto::FrameType::Info, &p, sizeof p);
+}
+
+void send_samples(const drivers::Icm20948::Sample& s) {
+    logproto::ImuPayload imu{};
+    imu.t_us = s.t_us;
+    for (int i = 0; i < 3; ++i) {
+        imu.accel[i] = s.accel_raw[i];
+        imu.gyro[i] = s.gyro_raw[i];
+    }
+    imu.temp = s.temp_raw;
+    (void)telemetry::send(logproto::FrameType::Imu, &imu, sizeof imu);
+    if (s.mag_new) {
+        logproto::MagPayload mag{};
+        mag.t_us = s.t_us;
+        for (int i = 0; i < 3; ++i) {
+            mag.mag[i] = s.mag_raw[i];
+        }
+        mag.flags = s.mag_overflow ? logproto::kMagFlagOverflow : 0;
+        (void)telemetry::send(logproto::FrameType::Mag, &mag, sizeof mag);
+    }
+}
 
 drivers::Icm20948::Error init_until_ok(drivers::Icm20948& imu, const drivers::Icm20948::Config& cfg) {
     for (;;) {
@@ -73,6 +160,8 @@ drivers::Icm20948::Error init_until_ok(drivers::Icm20948& imu, const drivers::Ic
 
 }  // namespace
 
+void request_gyro_calibration() { g_gyro_cal_requested.store(true); }
+
 void sensor_task(void*) {
     g_task = xTaskGetCurrentTaskHandle();
     bsp::i2c::init(kI2cSpeed);
@@ -84,6 +173,10 @@ void sensor_task(void*) {
     console::print("ICM-20948 ready at 0x%02X: %.1f Hz, +-4 g, +-500 dps, AK09916 at 100 Hz, I2C %lu kHz\n",
                    cfg.address, d(imu.output_rate_hz()),
                    static_cast<unsigned long>(static_cast<uint32_t>(kI2cSpeed) / 1000));
+    console::print("calibration: accel %s, mag %s (calibration_data.hpp)\n",
+                   (cal::kAccel.scale == cal::Vec3{1.0f, 1.0f, 1.0f} && cal::kAccel.bias == cal::Vec3{})
+                       ? "not fitted" : "fitted",
+                   cal::kMag.field_uT > 0.0f ? "fitted" : "not fitted");
 
     g_min_edge_spacing_us = static_cast<uint32_t>(0.5e6f / imu.output_rate_hz());
     bsp::imu_int::init(on_data_ready);
@@ -91,7 +184,10 @@ void sensor_task(void*) {
 
     const uint32_t print_every = static_cast<uint32_t>(imu.output_rate_hz() / 10.0f + 0.5f);  // ~10 Hz
     drivers::Icm20948::Sample s{};
-    std::array<float, 3> mag{};
+    cal::Vec3 mag{};
+    GyroBias gyro_bias;
+    gyro_bias.start(imu.output_rate_hz());
+    bool was_logging = false;
     Stats st;
     uint32_t stats_start_us = bsp::timer::micros();
     uint32_t last_t_us = 0;
@@ -144,34 +240,66 @@ void sensor_task(void*) {
             if (s.mag_overflow) {
                 ++st.mag_overflows;
             } else {
-                mag = s.mag_uT;
+                mag = cal::kMag.apply(s.mag_uT);
                 ++st.mag_samples;
             }
         }
 
-        if (st.samples % print_every == 0) {
+        if (g_gyro_cal_requested.exchange(false)) {
+            gyro_bias.start(imu.output_rate_hz());
+        }
+        if (gyro_bias.measuring) {
+            gyro_bias.add(s.gyro_rps, s.accel_mps2);
+        }
+
+        const bool logging = telemetry::logging();
+        if (logging) {
+            if (!was_logging) {
+                send_info(imu, gyro_bias);
+            }
+            send_samples(s);
+        } else if (st.samples % print_every == 0) {
+            const cal::Vec3 acc = cal::kAccel.apply(s.accel_mps2);
+            const cal::Vec3 gyr = sub(s.gyro_rps, gyro_bias.bias);
             console::print("acc %7.3f %7.3f %7.3f |%6.3f| m/s2  gyr %7.2f %7.2f %7.2f dps  "
                            "mag %6.1f %6.1f %6.1f |%5.1f| uT  %4.1f C\n",
-                           d(s.accel_mps2[0]), d(s.accel_mps2[1]), d(s.accel_mps2[2]), d(norm(s.accel_mps2)),
-                           d(s.gyro_rps[0] * kRadToDeg), d(s.gyro_rps[1] * kRadToDeg),
-                           d(s.gyro_rps[2] * kRadToDeg), d(mag[0]), d(mag[1]), d(mag[2]), d(norm(mag)),
-                           d(s.temp_c));
+                           d(acc[0]), d(acc[1]), d(acc[2]), d(norm(acc)), d(gyr[0] * kRadToDeg),
+                           d(gyr[1] * kRadToDeg), d(gyr[2] * kRadToDeg), d(mag[0]), d(mag[1]), d(mag[2]),
+                           d(norm(mag)), d(s.temp_c));
         }
+        was_logging = logging;
 
         const uint32_t elapsed_us = t_us - stats_start_us;
         if (elapsed_us >= kStatsPeriodUs) {
             const float secs = static_cast<float>(elapsed_us) * 1e-6f;
             const uint32_t glitches = g_int_glitches;
             g_int_glitches = 0;
-            console::print("-- imu %.1f Hz | mag %.1f Hz | missed %lu | bus errors %lu | mag overflow %lu | "
-                           "INT glitches %lu | read %lu us avg, %lu max | dt %lu..%lu us\n",
-                           d(static_cast<float>(st.samples) / secs), d(static_cast<float>(st.mag_samples) / secs),
-                           static_cast<unsigned long>(st.missed), static_cast<unsigned long>(st.bus_errors),
-                           static_cast<unsigned long>(st.mag_overflows), static_cast<unsigned long>(glitches),
-                           static_cast<unsigned long>(bsp::cycles::to_us(st.read_cycles_sum / (st.samples ? st.samples : 1))),
-                           static_cast<unsigned long>(bsp::cycles::to_us(st.read_cycles_max)),
-                           static_cast<unsigned long>(st.dt_min_us == UINT32_MAX ? 0 : st.dt_min_us),
-                           static_cast<unsigned long>(st.dt_max_us));
+            const float mag_hz = static_cast<float>(st.mag_samples) / secs;
+            if (mag_hz > kMagRateWarnHz) {
+                console::print("warning: magnetometer at %.1f Hz, expected 100 Hz (duplicate samples?)\n", d(mag_hz));
+            }
+            if (logging) {
+                logproto::StatsPayload p{};
+                p.t_us = t_us;
+                p.imu_samples = st.samples;
+                p.mag_samples = st.mag_samples;
+                p.missed = st.missed;
+                p.bus_errors = st.bus_errors;
+                p.int_glitches = glitches;
+                p.uart_dropped = bsp::uart::dropped_bytes();
+                (void)telemetry::send(logproto::FrameType::Stats, &p, sizeof p);
+                send_info(imu, gyro_bias);
+            } else {
+                console::print("-- imu %.1f Hz | mag %.1f Hz | missed %lu | bus errors %lu | mag overflow %lu | "
+                               "INT glitches %lu | read %lu us avg, %lu max | dt %lu..%lu us\n",
+                               d(static_cast<float>(st.samples) / secs), d(static_cast<float>(st.mag_samples) / secs),
+                               static_cast<unsigned long>(st.missed), static_cast<unsigned long>(st.bus_errors),
+                               static_cast<unsigned long>(st.mag_overflows), static_cast<unsigned long>(glitches),
+                               static_cast<unsigned long>(bsp::cycles::to_us(st.read_cycles_sum / (st.samples ? st.samples : 1))),
+                               static_cast<unsigned long>(bsp::cycles::to_us(st.read_cycles_max)),
+                               static_cast<unsigned long>(st.dt_min_us == UINT32_MAX ? 0 : st.dt_min_us),
+                               static_cast<unsigned long>(st.dt_max_us));
+            }
             st = Stats{};
             stats_start_us = t_us;
         }

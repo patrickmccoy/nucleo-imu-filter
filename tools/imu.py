@@ -1,0 +1,868 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["pyserial>=3.5", "numpy>=1.24"]
+# ///
+"""Host tool for the nucleo-imu-filter firmware: serial monitor, binary log recording and
+decoding, and accelerometer / magnetometer calibration.
+
+    uv run tools/imu.py monitor               text console; type commands (help, log on, ...)
+    uv run tools/imu.py record [-s SECONDS]   record a binary log to logs/, then decode it
+    uv run tools/imu.py decode LOG.bin        LOG.bin -> LOG_imu.csv, LOG_mag.csv, LOG.json
+    uv run tools/imu.py cal accel             guided six-position accelerometer calibration
+    uv run tools/imu.py cal mag               magnetometer ellipsoid fit (rotate the board)
+    uv run tools/imu.py cal accel --log F.bin fit from an earlier recording instead
+
+Calibration results go to calibration/icm20948.json, and src/calibration_data.hpp is generated
+from it; rebuild and flash the firmware to use them. The frame format is defined in
+src/log_protocol.hpp; keep the two in step.
+"""
+
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import select
+import signal
+import struct
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+import serial
+import serial.tools.list_ports
+
+ROOT = Path(__file__).resolve().parent.parent
+CAL_JSON = ROOT / "calibration" / "icm20948.json"
+CAL_HEADER = ROOT / "src" / "calibration_data.hpp"
+LOG_DIR = ROOT / "logs"
+
+BAUD = 921600
+GRAVITY = 9.80665
+PROTOCOL_VERSION = 1
+
+FT_IMU, FT_MAG, FT_INFO, FT_STATS, FT_TEXT = 0x01, 0x02, 0x10, 0x11, 0x20
+IMU_FMT = struct.Struct("<I3h3hh")
+MAG_FMT = struct.Struct("<I3hB")
+INFO_FMT = struct.Struct("<BBBBffffff3f")
+STATS_FMT = struct.Struct("<7I")
+
+
+# ---------------------------------------------------------------------------------------------
+# Frame decoding (COBS + CRC-16/CCITT-FALSE)
+
+
+def crc16(data: bytes) -> int:
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+def cobs_decode(data: bytes):
+    out = bytearray()
+    i, n = 0, len(data)
+    while i < n:
+        code = data[i]
+        if code == 0 or i + code > n:
+            return None
+        out += data[i + 1 : i + code]
+        i += code
+        if code < 0xFF and i < n:
+            out.append(0)
+    return bytes(out)
+
+
+class Info:
+    def __init__(self, payload: bytes):
+        f = INFO_FMT.unpack(payload)
+        self.version, self.imu_id, self.gyro_bias_valid = f[0], f[1], bool(f[2])
+        self.rate_hz, self.accel_scale, self.gyro_scale, self.mag_scale, self.temp_scale, self.temp_offset = f[4:10]
+        self.gyro_bias = list(f[10:13])
+
+    def as_dict(self):
+        return {
+            "protocol_version": self.version,
+            "imu": "ICM-20948" if self.imu_id == 1 else f"id {self.imu_id}",
+            "imu_rate_hz": self.rate_hz,
+            "accel_scale_mps2_per_count": self.accel_scale,
+            "gyro_scale_rps_per_count": self.gyro_scale,
+            "mag_scale_uT_per_count": self.mag_scale,
+            "temp_scale_C_per_count": self.temp_scale,
+            "temp_offset_C": self.temp_offset,
+            "gyro_bias_rps": self.gyro_bias,
+            "gyro_bias_valid": self.gyro_bias_valid,
+        }
+
+
+class FrameDecoder:
+    """Splits a byte stream on 0x00 and yields (type, payload) for frames that pass the CRC."""
+
+    def __init__(self):
+        self.buf = bytearray()
+        self.frames = 0
+        self.bad = 0
+        self.synced = False
+
+    def feed(self, data: bytes):
+        self.buf += data
+        while True:
+            end = self.buf.find(0)
+            if end < 0:
+                if len(self.buf) > 4096:  # no delimiter in sight: text, not frames
+                    del self.buf[:-1]
+                return
+            chunk = bytes(self.buf[:end])
+            del self.buf[: end + 1]
+            if not self.synced:  # whatever preceded the first delimiter is text or a partial frame
+                self.synced = True
+                continue
+            if not chunk:
+                continue
+            raw = cobs_decode(chunk)
+            if raw is None or len(raw) < 3 or crc16(raw[:-2]) != (raw[-2] | (raw[-1] << 8)):
+                self.bad += 1
+                continue
+            self.frames += 1
+            yield raw[0], raw[1:-2]
+
+
+# ---------------------------------------------------------------------------------------------
+# Serial link
+
+
+def find_port(explicit=None):
+    if explicit:
+        return explicit
+    for p in serial.tools.list_ports.comports():
+        if p.vid == 0x0483:  # STMicroelectronics ST-LINK
+            dev = p.device.replace("/dev/tty.", "/dev/cu.")
+            return dev
+    ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+    if ports:
+        return ports[0]
+    sys.exit("no ST-LINK serial port found; pass --port")
+
+
+class Link:
+    """Owns the serial port. A background thread reads it, writes the raw bytes to a file when
+    asked, decodes frames, prints Text frames and hands samples to a callback."""
+
+    def __init__(self, port, raw_file=None, on_frame=None, echo_text=True):
+        self.ser = serial.Serial(port, BAUD, timeout=0.05)
+        self.raw_file = raw_file
+        self.on_frame = on_frame
+        self.echo_text = echo_text
+        self.decoder = FrameDecoder()
+        self.info = None
+        self.stop = threading.Event()
+        self.bytes_in = 0
+        self.want_log = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    # The log runs on a lease: the board stops streaming LEASE_S seconds after the last
+    # "log on LEASE_S", and the reader thread renews it every RENEW_S while the log is wanted.
+    # The tool never sends "log off": with the ST-LINK firmware on this Nucleo (V2J27), a stream
+    # that stops right after the host sends something leaves the ST-LINK unable to pass any more
+    # data to the board until it is unplugged. A stream that ends by itself does not.
+    LEASE_S = 2
+    RENEW_S = 1.0
+
+    def start_log(self):
+        self.ser.reset_input_buffer()
+        self.want_log = True
+        self.thread.start()
+        t0 = time.time()
+        while self.info is None:
+            if time.time() - t0 > 3:
+                self.close()
+                sys.exit("no log frames from the board: is the firmware flashed, the port right, and the\n"
+                         "board able to receive? (if 'help' gets no answer in 'imu.py monitor', unplug the board)")
+            time.sleep(0.05)
+
+    def _run(self):
+        last_renew = 0.0
+        while not self.stop.is_set():
+            # All writes happen here, on the one thread that also reads the port.
+            if self.want_log and time.time() - last_renew >= self.RENEW_S:
+                self.ser.write(f"log on {self.LEASE_S}\n".encode())
+                last_renew = time.time()
+            data = self.ser.read(8192)
+            if not data:
+                continue
+            self.bytes_in += len(data)
+            if self.raw_file:
+                self.raw_file.write(data)
+            for ftype, payload in self.decoder.feed(data):
+                if ftype == FT_INFO and len(payload) == INFO_FMT.size:
+                    self.info = Info(payload)
+                elif ftype == FT_TEXT and self.echo_text:
+                    sys.stderr.write("\r\033[K[board] " + payload.decode(errors="replace").rstrip() + "\n")
+                if self.on_frame:
+                    self.on_frame(ftype, payload)
+
+    def close(self):
+        """Stops renewing the lease, waits for the board to end the stream, then closes the port."""
+        self.want_log = False
+        try:
+            if self.thread.is_alive():
+                t0 = time.time()
+                last = self.decoder.frames
+                quiet_since = time.time()
+                while time.time() - t0 < self.LEASE_S + 2.0 and time.time() - quiet_since < 0.5:
+                    time.sleep(0.05)
+                    if self.decoder.frames != last:
+                        last = self.decoder.frames
+                        quiet_since = time.time()
+        finally:
+            self.stop.set()
+            if self.thread.is_alive():
+                self.thread.join(1)
+            self.ser.close()
+
+
+# ---------------------------------------------------------------------------------------------
+# Log files
+
+
+def read_log(path):
+    """Decodes a raw .bin recording into arrays of SI values (uncalibrated, gyro bias not removed)."""
+    dec = FrameDecoder()
+    # The recording starts with the "log on" reply; frames start after its delimiter.
+    imu, mag, stats, infos, texts = [], [], [], [], []
+    with open(path, "rb") as f:
+        data = f.read()
+    for ftype, p in dec.feed(data):
+        if ftype == FT_IMU and len(p) == IMU_FMT.size:
+            imu.append(IMU_FMT.unpack(p))
+        elif ftype == FT_MAG and len(p) == MAG_FMT.size:
+            mag.append(MAG_FMT.unpack(p))
+        elif ftype == FT_INFO and len(p) == INFO_FMT.size:
+            infos.append(Info(p))
+        elif ftype == FT_STATS and len(p) == STATS_FMT.size:
+            stats.append(STATS_FMT.unpack(p))
+        elif ftype == FT_TEXT:
+            texts.append(p.decode(errors="replace"))
+    if not infos:
+        sys.exit(f"{path}: no Info frame; not a log from this firmware?")
+    info = infos[0]
+    if info.version != PROTOCOL_VERSION:
+        sys.exit(f"{path}: protocol version {info.version}, this tool reads {PROTOCOL_VERSION}")
+    imu = np.array(imu, dtype=np.int64).reshape(-1, 8)
+    mag = np.array(mag, dtype=np.int64).reshape(-1, 5)
+    out = {
+        "info": info,
+        "infos": infos,
+        "t_imu": unwrap_us(imu[:, 0]),
+        "accel": imu[:, 1:4] * info.accel_scale,
+        "gyro": imu[:, 4:7] * info.gyro_scale,
+        "temp": imu[:, 7] * info.temp_scale + info.temp_offset,
+        "t_mag": unwrap_us(mag[:, 0]),
+        "mag": mag[:, 1:4] * info.mag_scale,
+        "mag_overflow": (mag[:, 4] & 1).astype(bool),
+        "stats": np.array(stats, dtype=np.int64).reshape(-1, 7),
+        "texts": texts,
+        "frames": dec.frames,
+        "bad_frames": dec.bad,
+    }
+    return out
+
+
+def unwrap_us(t):
+    """32-bit microsecond timestamps -> monotonic int64, handling the 71.6-minute wrap."""
+    if len(t) == 0:
+        return t
+    d = np.diff(t) % (1 << 32)
+    return np.concatenate([[t[0]], t[0] + np.cumsum(d)])
+
+
+def summarize(log):
+    info, t, tm = log["info"], log["t_imu"], log["t_mag"]
+    dur = (t[-1] - t[0]) * 1e-6 if len(t) > 1 else 0.0
+    nominal = 1e6 / info.rate_hz
+    gaps = int(np.sum(np.diff(t) > 1.5 * nominal)) if len(t) > 1 else 0
+    st = log["stats"]
+    s = {
+        "duration_s": round(dur, 3),
+        "imu_samples": int(len(t)),
+        "imu_rate_hz": round((len(t) - 1) / dur, 2) if dur > 0 else 0,
+        "imu_gaps": gaps,
+        "mag_samples": int(len(tm)),
+        "mag_rate_hz": round((len(tm) - 1) / ((tm[-1] - tm[0]) * 1e-6), 2) if len(tm) > 1 else 0,
+        "mag_overflows": int(log["mag_overflow"].sum()),
+        "frames": log["frames"],
+        "bad_frames": log["bad_frames"],
+        "board_missed": int(st[:, 3].sum()) if len(st) else 0,
+        "board_bus_errors": int(st[:, 4].sum()) if len(st) else 0,
+        "board_int_glitches": int(st[:, 5].sum()) if len(st) else 0,
+        "uart_dropped_bytes": int(st[-1, 6] - st[0, 6]) if len(st) > 1 else 0,
+    }
+    return s
+
+
+def print_summary(s):
+    print(
+        f"  {s['duration_s']:.1f} s | imu {s['imu_samples']} samples, {s['imu_rate_hz']} Hz, {s['imu_gaps']} gaps | "
+        f"mag {s['mag_samples']} samples, {s['mag_rate_hz']} Hz, {s['mag_overflows']} overflows\n"
+        f"  frames {s['frames']} ok, {s['bad_frames']} bad | board: missed {s['board_missed']}, "
+        f"bus errors {s['board_bus_errors']}, INT glitches {s['board_int_glitches']}, "
+        f"dropped {s['uart_dropped_bytes']} B"
+    )
+    if s["imu_gaps"] or s["bad_frames"] or s["uart_dropped_bytes"]:
+        print("  warning: the log has gaps or lost frames")
+    if s["mag_rate_hz"] > 110:
+        print("  warning: magnetometer above 100 Hz: duplicate samples?")
+
+
+def decode(path, quiet=False):
+    path = Path(path)
+    log = read_log(path)
+    stem = path.with_suffix("")
+    t0 = log["t_imu"][0] if len(log["t_imu"]) else 0
+    with open(f"{stem}_imu.csv", "w") as f:
+        f.write("t_us,ax_mps2,ay_mps2,az_mps2,gx_rps,gy_rps,gz_rps,temp_c\n")
+        for t, a, g, tc in zip(log["t_imu"], log["accel"], log["gyro"], log["temp"]):
+            f.write(f"{t - t0},{a[0]:.6g},{a[1]:.6g},{a[2]:.6g},{g[0]:.6g},{g[1]:.6g},{g[2]:.6g},{tc:.3f}\n")
+    with open(f"{stem}_mag.csv", "w") as f:
+        f.write("t_us,mx_uT,my_uT,mz_uT,overflow\n")
+        for t, m, ovf in zip(log["t_mag"], log["mag"], log["mag_overflow"]):
+            f.write(f"{t - t0},{m[0]:.6g},{m[1]:.6g},{m[2]:.6g},{int(ovf)}\n")
+    summary = summarize(log)
+    meta = {
+        "source": path.name,
+        "frame": "ICM-20948 accel/gyro axes; magnetometer rotated into them",
+        "units": "SI, uncalibrated; gyro bias not removed (see gyro_bias_rps)",
+        "t_us": "microseconds since the first IMU sample",
+        **log["info"].as_dict(),
+        "summary": summary,
+        "board_text": log["texts"],
+    }
+    if CAL_JSON.exists():
+        meta["calibration_file"] = json.loads(CAL_JSON.read_text())
+    Path(f"{stem}.json").write_text(json.dumps(meta, indent=2) + "\n")
+    if not quiet:
+        print(f"decoded {path.name} -> {stem.name}_imu.csv, {stem.name}_mag.csv, {stem.name}.json")
+        print_summary(summary)
+    return log
+
+
+# ---------------------------------------------------------------------------------------------
+# Live sample collection
+
+
+class Collector:
+    """Collects samples from Link frames; thread-safe snapshots for the main thread."""
+
+    def __init__(self, keep_s=3.0):
+        self.lock = threading.Lock()
+        self.recent = deque(maxlen=int(keep_s * 1200))  # (accel_counts, gyro_counts)
+        self.capture = None  # list while capturing IMU samples
+        self.mag = None  # list while capturing mag samples
+
+    def on_frame(self, ftype, p):
+        if ftype == FT_IMU and len(p) == IMU_FMT.size:
+            f = IMU_FMT.unpack(p)
+            with self.lock:
+                self.recent.append((f[1:4], f[4:7]))
+                if self.capture is not None:
+                    self.capture.append((f[1:4], f[4:7]))
+        elif ftype == FT_MAG and len(p) == MAG_FMT.size and self.mag is not None:
+            f = MAG_FMT.unpack(p)
+            if not f[4] & 1:
+                with self.lock:
+                    self.mag.append(f[1:4])
+
+    def latest(self, n):
+        with self.lock:
+            items = list(self.recent)[-n:]
+        return items
+
+
+_stdin_pending = bytearray()
+_stdin_eof = False
+
+
+def stdin_line_ready(timeout):
+    """Returns the next typed line (stripped, lower case), or None if none arrives within timeout.
+    Reads the file descriptor directly: sys.stdin's own buffer can hold a line that select()
+    no longer reports, which made answers arrive one keypress late."""
+    global _stdin_eof
+    fd = sys.stdin.fileno()
+    if b"\n" not in _stdin_pending:
+        if _stdin_eof:
+            time.sleep(timeout)
+            return None
+        r, _, _ = select.select([fd], [], [], timeout)
+        if r:
+            data = os.read(fd, 1024)
+            if not data:  # end of input (stdin closed): stop polling it
+                _stdin_eof = True
+                return None
+            _stdin_pending.extend(data)
+    if b"\n" in _stdin_pending:
+        i = _stdin_pending.index(b"\n")
+        line = bytes(_stdin_pending[:i])
+        del _stdin_pending[: i + 1]
+        return line.decode(errors="replace").strip().lower()
+    return None
+
+
+def discard_typed_input():
+    """Drops lines typed while the tool was busy (e.g. during a capture), so they are not
+    mistaken for answers to the next prompt."""
+    fd = sys.stdin.fileno()
+    while not _stdin_eof and select.select([fd], [], [], 0)[0]:
+        if not os.read(fd, 1024):
+            break
+    _stdin_pending.clear()
+
+
+def new_log_path(kind):
+    LOG_DIR.mkdir(exist_ok=True)
+    return LOG_DIR / f"{kind}_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}.bin"
+
+
+# ---------------------------------------------------------------------------------------------
+# Accelerometer calibration
+
+
+AXES = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"]
+STILL_ACCEL_STD = 0.06  # m/s^2, per axis
+STILL_GYRO_STD = np.radians(0.5)  # rad/s, per axis
+POSE_SECONDS = 2.0
+
+
+def up_axis(a):
+    """Which sensor axis points up (+ means the axis reads +g), and its tilt from vertical in degrees."""
+    i = int(np.argmax(np.abs(a)))
+    n = np.linalg.norm(a)
+    tilt = np.degrees(np.arccos(min(1.0, abs(a[i]) / n))) if n > 0 else 90.0
+    return ("+" if a[i] > 0 else "-") + "XYZ"[i], tilt
+
+
+def fit_accel(poses):
+    """poses: (N, 3) mean specific force per still pose, m/s^2. Model a = S (raw - b), S diagonal.
+    Least squares on | S (raw - b) | = g, solved by Gauss-Newton from the per-axis estimate."""
+    P = np.asarray(poses, dtype=float)
+    b = np.zeros(3)
+    s = np.ones(3)
+    for i in range(3):  # start: midpoint and half-range of the poses along each axis
+        hi, lo = P[:, i].max(), P[:, i].min()
+        if hi > GRAVITY / 2 and lo < -GRAVITY / 2:
+            b[i] = (hi + lo) / 2
+            s[i] = 2 * GRAVITY / (hi - lo)
+    for _ in range(50):
+        d = P - b
+        u = d * s
+        n = np.linalg.norm(u, axis=1)
+        r = n - GRAVITY
+        J = np.hstack([-(u * s) / n[:, None], (u * d) / n[:, None]])  # d n / d b, d n / d s
+        step, *_ = np.linalg.lstsq(J, -r, rcond=None)
+        b += step[:3]
+        s += step[3:]
+        if np.max(np.abs(step)) < 1e-9:
+            break
+    res = np.linalg.norm((P - b) * s, axis=1) - GRAVITY
+    return b, s, res
+
+
+def accel_report(poses, b, s, res):
+    print("\n  pose  raw |a| m/s2   calibrated |a|   error mg")
+    for p, r in zip(poses, res):
+        ax, tilt = up_axis(p)
+        print(f"  {ax:>3} {tilt:4.0f}deg  {np.linalg.norm(p):8.4f}   {np.linalg.norm((p - b) * s):8.4f}   {r / GRAVITY * 1000:+7.2f}")
+    rms = float(np.sqrt(np.mean(res**2)))
+    print(f"\n  bias  {b[0]:+.4f} {b[1]:+.4f} {b[2]:+.4f} m/s2")
+    print(f"  scale {s[0]:.5f} {s[1]:.5f} {s[2]:.5f}")
+    print(f"  residual {rms / GRAVITY * 1000:.2f} mg RMS over {len(poses)} poses")
+    if len(poses) <= 6:
+        print("  (6 poses fit 6 parameters exactly; tilted extra poses make the residual meaningful)")
+    elif rms / GRAVITY > 0.01:
+        print("  warning: residual above 10 mg; a pose may not have been still")
+    return rms
+
+
+def still_segments(accel, gyro, rate_hz):
+    """Finds still stretches of at least POSE_SECONDS in a recording; returns their mean accel."""
+    win = int(rate_hz * 0.5)
+    n = len(accel) // win
+    still = []
+    for k in range(n):
+        a, g = accel[k * win : (k + 1) * win], gyro[k * win : (k + 1) * win]
+        still.append(a.std(axis=0).max() < STILL_ACCEL_STD and g.std(axis=0).max() < STILL_GYRO_STD)
+    poses, k = [], 0
+    need = int(POSE_SECONDS / 0.5)
+    while k < n:
+        if still[k]:
+            j = k
+            while j < n and still[j]:
+                j += 1
+            if j - k >= need:
+                m = accel[k * win : j * win].mean(axis=0)
+                if not poses or np.degrees(np.arccos(np.clip(np.dot(m, poses[-1]) / np.linalg.norm(m) / np.linalg.norm(poses[-1]), -1, 1))) > 10:
+                    poses.append(m)
+            k = j
+        else:
+            k += 1
+    return poses
+
+
+def cal_accel(args):
+    if args.log:
+        log = read_log(args.log)
+        poses = still_segments(log["accel"], log["gyro"], log["info"].rate_hz)
+        print(f"{args.log}: {len(poses)} still poses found")
+        source = Path(args.log).name
+    else:
+        poses, source = accel_live(args)
+    covered = {up_axis(p)[0] for p in poses}
+    missing = [a for a in AXES if a not in covered]
+    if missing:
+        sys.exit(f"not enough poses: no pose with {', '.join(missing)} up")
+    b, s, res = fit_accel(poses)
+    rms = accel_report(poses, b, s, res)
+    save_calibration(
+        "accel",
+        {
+            "bias_mps2": b.tolist(),
+            "scale": s.tolist(),
+            "residual_rms_mg": rms / GRAVITY * 1000,
+            "poses": len(poses),
+            "source": source,
+            "date": dt.date.today().isoformat(),
+        },
+    )
+
+
+def accel_live(args):
+    path = new_log_path("accel")
+    col = Collector()
+    with open(path, "wb") as raw:
+        link = Link(find_port(args.port), raw_file=raw, on_frame=col.on_frame, echo_text=False)
+        link.start_log()
+        info = link.info
+        print(
+            "Accelerometer calibration. Hold the board still in each orientation and press Enter.\n"
+            "Needed: each sensor axis pointing straight up once (+X, -X, +Y, -Y, +Z, -Z), then at\n"
+            "least 2 extra poses tilted at odd angles to check the fit. Type 'd' + Enter when done,\n"
+            "'q' + Enter to abort. The status line shows which axis currently points up.\n"
+        )
+        poses = []
+        try:
+            while True:
+                covered = {up_axis(p)[0] for p in poses if up_axis(p)[1] < 20}
+                missing = [a for a in AXES if a not in covered]
+                extra = len(poses) - len(covered)
+                recent = col.latest(int(info.rate_hz * 0.2))
+                if recent:
+                    a = np.mean([r[0] for r in recent], axis=0) * info.accel_scale
+                    ax, tilt = up_axis(a)
+                    if missing:
+                        need = f"still needed: {' '.join(missing)}"
+                    elif extra < 2:
+                        need = f"tilted poses: {extra} of 2"
+                    else:
+                        need = f"tilted poses: {extra}; type d + Enter to fit"
+                    sys.stdout.write(f"\r\033[K  up: {ax} ({tilt:4.1f} deg off)  | poses {len(poses)} | {need}  > ")
+                    sys.stdout.flush()
+                cmd = stdin_line_ready(0.2)
+                if cmd is None:
+                    continue
+                if cmd == "q":
+                    sys.exit("aborted")
+                if cmd == "d":
+                    if missing or extra < 2:
+                        print("  not done yet: " + (f"missing {' '.join(missing)}" if missing else "need 2 tilted poses"))
+                        continue
+                    break
+                with col.lock:
+                    col.capture = []
+                time.sleep(POSE_SECONDS)
+                with col.lock:
+                    cap, col.capture = col.capture, None
+                discard_typed_input()
+                acc = np.array([c[0] for c in cap]) * info.accel_scale
+                gyr = np.array([c[1] for c in cap]) * info.gyro_scale
+                if len(acc) < info.rate_hz * POSE_SECONDS * 0.9:
+                    print(f"\n  only {len(acc)} samples; try again")
+                    continue
+                a_std, g_std = acc.std(axis=0).max(), gyr.std(axis=0).max()
+                if a_std > STILL_ACCEL_STD or g_std > STILL_GYRO_STD:
+                    print(f"\n  moved during capture ({a_std:.3f} m/s2, {np.degrees(g_std):.2f} dps spread); try again")
+                    continue
+                m = acc.mean(axis=0)
+                ax, tilt = up_axis(m)
+                if any(np.degrees(np.arccos(np.clip(np.dot(m, p) / np.linalg.norm(m) / np.linalg.norm(p), -1, 1))) < 10 for p in poses):
+                    print("\n  same orientation as an earlier pose; turn the board")
+                    continue
+                kind = "axis" if tilt < 20 else "tilted"
+                if tilt >= 5 and tilt < 20:
+                    print(f"\n  note: {ax} is {tilt:.1f} deg off vertical; within 5 deg is better for an axis pose")
+                poses.append(m)
+                print(f"\n  pose {len(poses)}: {ax} up, {tilt:.1f} deg off ({kind}), |a| = {np.linalg.norm(m):.4f} m/s2")
+        finally:
+            link.close()
+    print(f"recorded {path.relative_to(ROOT)}")
+    return poses, path.name
+
+
+# ---------------------------------------------------------------------------------------------
+# Magnetometer calibration
+
+
+def fit_ellipsoid(m):
+    """General ellipsoid fit. Returns hard iron h, soft iron A (symmetric) and field radius R so
+    that |A (m - h)| ~= R for every sample."""
+    x, y, z = m[:, 0], m[:, 1], m[:, 2]
+    D = np.column_stack([x * x, y * y, z * z, 2 * x * y, 2 * x * z, 2 * y * z, 2 * x, 2 * y, 2 * z])
+    v, *_ = np.linalg.lstsq(D, np.ones(len(m)), rcond=None)
+    Q = np.array([[v[0], v[3], v[4]], [v[3], v[1], v[5]], [v[4], v[5], v[2]]])
+    u = v[6:9]
+    h = -np.linalg.solve(Q, u)
+    k = 1.0 + h @ Q @ h
+    M = Q / k  # (m - h)^T M (m - h) = 1
+    w, V = np.linalg.eigh(M)
+    if np.any(w <= 0):
+        raise ValueError("fit is not an ellipsoid: rotate the board through more orientations")
+    radii = 1 / np.sqrt(w)
+    R = float(np.prod(radii) ** (1 / 3))  # geometric mean radius keeps the field magnitude
+    A = R * (V @ np.diag(np.sqrt(w)) @ V.T)
+    return h, A, R, radii
+
+
+def coverage(m):
+    """How many of 26 directions (cube faces, edges, corners) the samples reach around the centre."""
+    if len(m) < 10:
+        return 0
+    c = (m.max(axis=0) + m.min(axis=0)) / 2
+    r = (m.max(axis=0) - m.min(axis=0)) / 2
+    r[r == 0] = 1
+    q = np.round(np.clip((m - c) / r, -1, 1) * 1.0).astype(int)
+    dirs = {tuple(d) for d in q if any(d)}
+    return len(dirs)
+
+
+def mag_report(m, h, A, R, radii):
+    n_raw = np.linalg.norm(m - h, axis=1)
+    n_cal = np.linalg.norm((m - h) @ A.T, axis=1)
+    print(f"\n  samples {len(m)} | directions covered {coverage(m)}/26")
+    print(f"  hard iron {h[0]:+.2f} {h[1]:+.2f} {h[2]:+.2f} uT")
+    print("  soft iron " + "\n            ".join(" ".join(f"{a:+.4f}" for a in row) for row in A))
+    print(f"  ellipsoid semi-axes {radii[0]:.1f} {radii[1]:.1f} {radii[2]:.1f} uT")
+    print(f"  field {R:.1f} uT (Earth: about 25-65 uT)")
+    spread_raw = 100 * n_raw.std() / n_raw.mean()
+    spread_cal = 100 * n_cal.std() / n_cal.mean()
+    print(f"  |m| spread: {spread_raw:.1f}% after hard-iron only, {spread_cal:.2f}% after full fit")
+    if not 20 < R < 70:
+        print("  warning: field strength outside 20-70 uT; magnetic material near the sensor?")
+    if spread_cal > 3:
+        print("  warning: spread above 3%; rotate through more orientations, away from metal")
+    return spread_cal
+
+
+def cal_mag(args):
+    if args.log:
+        log = read_log(args.log)
+        m = log["mag"][~log["mag_overflow"]]
+        source = Path(args.log).name
+    else:
+        m, source = mag_live(args)
+    if len(m) < 300:
+        sys.exit(f"only {len(m)} magnetometer samples; need 300+")
+    try:
+        h, A, R, radii = fit_ellipsoid(m)
+    except (ValueError, np.linalg.LinAlgError) as e:
+        sys.exit(f"magnetometer fit failed: {e}")
+    spread = mag_report(m, h, A, R, radii)
+    save_calibration(
+        "mag",
+        {
+            "hard_iron_uT": h.tolist(),
+            "soft_iron": A.tolist(),
+            "field_uT": R,
+            "norm_spread_pct": spread,
+            "samples": int(len(m)),
+            "coverage_of_26": coverage(m),
+            "source": source,
+            "date": dt.date.today().isoformat(),
+        },
+    )
+
+
+def mag_live(args):
+    path = new_log_path("mag")
+    col = Collector()
+    col.mag = []
+    with open(path, "wb") as raw:
+        link = Link(find_port(args.port), raw_file=raw, on_frame=col.on_frame, echo_text=False)
+        link.start_log()
+        info = link.info
+        print(
+            f"Magnetometer calibration: for up to {args.seconds:.0f} s, slowly turn the board through every\n"
+            "orientation (roll it over on all sides, spin it flat, tumble it), away from metal and magnets.\n"
+            "Press Enter to stop early once coverage is 24/26 or better.\n"
+        )
+        t0 = time.time()
+        try:
+            while time.time() - t0 < args.seconds:
+                with col.lock:
+                    m = np.array(col.mag, dtype=float) * info.mag_scale
+                sys.stdout.write(f"\r\033[K  {time.time() - t0:4.0f} s | {len(m)} samples | directions {coverage(m)}/26  ")
+                sys.stdout.flush()
+                if stdin_line_ready(0.3) is not None:
+                    break
+        finally:
+            link.close()
+    print(f"\nrecorded {path.relative_to(ROOT)}")
+    with col.lock:
+        return np.array(col.mag, dtype=float) * info.mag_scale, path.name
+
+
+# ---------------------------------------------------------------------------------------------
+# Calibration file and generated header
+
+
+def save_calibration(kind, values):
+    data = json.loads(CAL_JSON.read_text()) if CAL_JSON.exists() else {"imu": "ICM-20948"}
+    data[kind] = values
+    CAL_JSON.parent.mkdir(exist_ok=True)
+    CAL_JSON.write_text(json.dumps(data, indent=2) + "\n")
+    write_header(data)
+    print(f"\nsaved {CAL_JSON.relative_to(ROOT)} and {CAL_HEADER.relative_to(ROOT)}; rebuild and flash to use it")
+
+
+def fmt(x):
+    """A C++ float literal: 52 -> 52.0f, 1e-05 -> 1e-05f."""
+    s = f"{float(x):.7g}"
+    if not any(c in s for c in ".e"):
+        s += ".0"
+    return s + "f"
+
+
+def write_header(data):
+    lines = [
+        "// Generated by tools/imu.py from calibration/icm20948.json. Do not edit by hand.",
+        "#pragma once",
+        "",
+        '#include "calibration.hpp"',
+        "",
+        "namespace cal {",
+        "",
+    ]
+    a = data.get("accel")
+    if a:
+        lines += [
+            f"// Accelerometer: {a['poses']} poses, residual {a['residual_rms_mg']:.2f} mg RMS ({a['source']}, {a['date']})",
+            "inline constexpr AccelCalibration kAccel{",
+            f"    Vec3{{{', '.join(fmt(v) for v in a['bias_mps2'])}}},",
+            f"    Vec3{{{', '.join(fmt(v) for v in a['scale'])}}},",
+            "};",
+        ]
+    else:
+        lines += ["// Accelerometer: not calibrated", "inline constexpr AccelCalibration kAccel{};"]
+    lines.append("")
+    m = data.get("mag")
+    if m:
+        rows = ",\n          ".join(f"Vec3{{{', '.join(fmt(v) for v in row)}}}" for row in m["soft_iron"])
+        lines += [
+            f"// Magnetometer: {m['samples']} samples, |m| spread {m['norm_spread_pct']:.2f}% ({m['source']}, {m['date']})",
+            "inline constexpr MagCalibration kMag{",
+            f"    Vec3{{{', '.join(fmt(v) for v in m['hard_iron_uT'])}}},",
+            f"    Mat3{{{rows}}},",
+            f"    {fmt(m['field_uT'])},",
+            "};",
+        ]
+    else:
+        lines += ["// Magnetometer: not calibrated", "inline constexpr MagCalibration kMag{};"]
+    lines += ["", "}  // namespace cal", ""]
+    CAL_HEADER.write_text("\n".join(lines))
+
+
+# ---------------------------------------------------------------------------------------------
+# Commands
+
+
+def cmd_monitor(args):
+    port = find_port(args.port)
+    ser = serial.Serial(port, BAUD, timeout=0.05)
+    print(f"{port} at {BAUD} baud. Type a command and Enter (help lists them); Ctrl-C quits.\n"
+          "Use 'log on SECONDS' rather than 'log off' to end a log (see README: ST-LINK firmware).")
+    try:
+        while True:
+            data = ser.read(4096)
+            if data:
+                sys.stdout.write(data.replace(b"\r", b"").decode(errors="replace"))
+                sys.stdout.flush()
+            line = stdin_line_ready(0)
+            if line is not None:
+                ser.write(line.encode() + b"\n")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        ser.close()
+
+
+def cmd_record(args):
+    path = Path(args.out) if args.out else new_log_path("log")
+    with open(path, "wb") as raw:
+        link = Link(find_port(args.port), raw_file=raw)
+        link.start_log()
+        print(f"recording to {path} ({'until Ctrl-C' if not args.seconds else f'{args.seconds:.0f} s'})")
+        t0 = time.time()
+        try:
+            while not args.seconds or time.time() - t0 < args.seconds:
+                time.sleep(0.5)
+                sys.stdout.write(
+                    f"\r\033[K  {time.time() - t0:6.1f} s | {link.bytes_in / 1024:8.1f} KiB | "
+                    f"{link.decoder.frames} frames, {link.decoder.bad} bad"
+                )
+                sys.stdout.flush()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            link.close()
+    print()
+    decode(path)
+
+
+def main():
+    # Treat SIGTERM like Ctrl-C, so the port is closed the same careful way.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--port", help="serial port (default: the ST-LINK virtual COM port)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("monitor", help="text console")
+    r = sub.add_parser("record", help="record a binary log and decode it")
+    r.add_argument("-s", "--seconds", type=float, default=0, help="stop after this long (default: Ctrl-C)")
+    r.add_argument("-o", "--out", help="output .bin path (default: logs/log_<time>.bin)")
+    d = sub.add_parser("decode", help="decode a .bin log to CSV")
+    d.add_argument("log", nargs="+")
+    c = sub.add_parser("cal", help="calibrate the accelerometer or magnetometer")
+    c.add_argument("sensor", choices=["accel", "mag"])
+    c.add_argument("--log", help="fit from this recording instead of recording now")
+    c.add_argument("-s", "--seconds", type=float, default=90, help="mag: longest recording (default 90)")
+    h = sub.add_parser("header", help="regenerate src/calibration_data.hpp from the JSON")
+    args = ap.parse_args()
+
+    if args.cmd == "monitor":
+        cmd_monitor(args)
+    elif args.cmd == "record":
+        cmd_record(args)
+    elif args.cmd == "decode":
+        for p in args.log:
+            decode(p)
+    elif args.cmd == "cal":
+        (cal_accel if args.sensor == "accel" else cal_mag)(args)
+    elif args.cmd == "header":
+        write_header(json.loads(CAL_JSON.read_text()))
+        print(f"wrote {CAL_HEADER.relative_to(ROOT)}")
+
+
+if __name__ == "__main__":
+    main()

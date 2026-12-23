@@ -22,7 +22,8 @@ void toggle();
 }  // namespace led
 
 // USART2 on PA2 (TX) / PA3 (RX), routed to the ST-LINK virtual COM port.
-// Transmit is DMA-driven (DMA1 Stream 6, channel 4) from a 2 KiB ring buffer.
+// Transmit is DMA-driven (DMA1 Stream 6, channel 4) from a 4 KiB ring buffer.
+// Receive is interrupt-driven: each byte is handed to the callback set with set_rx_callback().
 namespace uart {
 void init(uint32_t baud);
 
@@ -31,6 +32,20 @@ void init(uint32_t baud);
 // counted in dropped_bytes(), and false is returned. Never blocks, so it is safe from
 // any task or ISR. Interrupts are masked only while the bytes are copied.
 bool write(const char* data, std::size_t len);
+
+// Same as write(), but sends the bytes unchanged (for binary frames).
+bool write_raw(const uint8_t* data, std::size_t len);
+
+// Called from the USART2 interrupt (NVIC priority 6, FreeRTOS FromISR APIs allowed) for every
+// received byte. Pass nullptr to ignore received bytes.
+using RxCallback = void (*)(uint8_t byte);
+void set_rx_callback(RxCallback cb);
+
+// Receive counters since boot: bytes received, bytes with framing or noise errors (wrong baud
+// rate), and bytes lost because the previous one had not been read yet (overrun).
+uint32_t rx_bytes();
+uint32_t rx_errors();
+uint32_t rx_overruns();
 
 // Polled transmit for fatal-error paths: finishes the DMA transfer in progress, drains
 // everything still queued, then sends `data` byte by byte. Works with interrupts disabled.

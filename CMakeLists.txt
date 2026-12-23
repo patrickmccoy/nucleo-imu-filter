@@ -67,6 +67,8 @@ add_executable(firmware
     src/console.cpp
     src/i2c_scan.cpp
     src/sensor_task.cpp
+    src/commands.cpp
+    src/telemetry.cpp
     src/drivers/icm20948.cpp
     src/rtos_hooks.cpp
     src/cpp_runtime.cpp)

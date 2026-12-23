@@ -56,14 +56,11 @@ constexpr uint8_t kAkContinuous100Hz = 0x08;
 constexpr uint8_t kAkSoftReset = 0x01;
 constexpr uint8_t kAkSt1Drdy = 1U << 0;
 constexpr uint8_t kAkSt2Hofl = 1U << 3;
-constexpr float kAkUtPerLsb = 0.15f;
 
 constexpr std::size_t kBurstLen = 14 + 9;
 
 constexpr float kGravity = 9.80665f;
 constexpr float kDegToRad = 3.14159265358979f / 180.0f;
-constexpr float kTempLsbPerC = 333.87f;
-constexpr float kTempOffsetC = 21.0f;
 
 int16_t be16(const uint8_t* p) { return static_cast<int16_t>((p[0] << 8) | p[1]); }
 int16_t le16(const uint8_t* p) { return static_cast<int16_t>((p[1] << 8) | p[0]); }
@@ -227,10 +224,13 @@ Icm20948::Error Icm20948::read(uint32_t t_us, Sample& out) {
 
     out.t_us = t_us;
     for (int i = 0; i < 3; ++i) {
-        out.accel_mps2[i] = static_cast<float>(be16(&buf[2 * i])) * accel_scale_;
-        out.gyro_rps[i] = static_cast<float>(be16(&buf[6 + 2 * i])) * gyro_scale_;
+        out.accel_raw[i] = be16(&buf[2 * i]);
+        out.gyro_raw[i] = be16(&buf[6 + 2 * i]);
+        out.accel_mps2[i] = static_cast<float>(out.accel_raw[i]) * accel_scale_;
+        out.gyro_rps[i] = static_cast<float>(out.gyro_raw[i]) * gyro_scale_;
     }
-    out.temp_c = static_cast<float>(be16(&buf[12])) / kTempLsbPerC + kTempOffsetC;
+    out.temp_raw = be16(&buf[12]);
+    out.temp_c = static_cast<float>(out.temp_raw) * kTempScale + kTempOffset;
 
     const uint8_t* mag = &buf[14];
     const std::array<int16_t, 3> raw{le16(&mag[1]), le16(&mag[3]), le16(&mag[5])};
@@ -238,10 +238,12 @@ Icm20948::Error Icm20948::read(uint32_t t_us, Sample& out) {
     out.mag_overflow = (mag[8] & kAkSt2Hofl) != 0;
     if (out.mag_new) {
         last_mag_raw_ = raw;
-        // AK09916 axes -> ICM-20948 accel/gyro axes: x stays, y and z flip.
-        out.mag_uT[0] = static_cast<float>(raw[0]) * kAkUtPerLsb;
-        out.mag_uT[1] = -static_cast<float>(raw[1]) * kAkUtPerLsb;
-        out.mag_uT[2] = -static_cast<float>(raw[2]) * kAkUtPerLsb;
+        // AK09916 axes -> ICM-20948 accel/gyro axes: x stays, y and z flip. The AK09916 range is
+        // +-32752, so negating cannot overflow.
+        out.mag_raw = {raw[0], static_cast<int16_t>(-raw[1]), static_cast<int16_t>(-raw[2])};
+        for (int i = 0; i < 3; ++i) {
+            out.mag_uT[i] = static_cast<float>(out.mag_raw[i]) * kMagScale;
+        }
     }
     return Error::None;
 }

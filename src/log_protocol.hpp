@@ -1,0 +1,133 @@
+// Binary log stream: frame layout shared with the host decoder (tools/imu.py).
+//
+// Each frame is  COBS( type | payload | crc16 ) 0x00
+//   - type: one byte, FrameType below
+//   - payload: little-endian, packed, layout per type below
+//   - crc16: CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) over type and payload, little-endian
+//   - COBS removes every 0x00 from the frame, so 0x00 marks the end of each frame and a reader
+//     can resynchronise after lost bytes by skipping to the next 0x00.
+//
+// Sensor values are raw counts in the ICM-20948 accel/gyro axes (the magnetometer already rotated
+// into them); the Info frame carries the scale factors to convert them to SI units. Bump
+// kProtocolVersion whenever a layout changes, and update tools/imu.py to match.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace logproto {
+
+inline constexpr uint8_t kProtocolVersion = 1;
+
+enum class FrameType : uint8_t {
+    Imu = 0x01,    // every accel/gyro sample
+    Mag = 0x02,    // every new magnetometer sample
+    Info = 0x10,   // at log start and once a second: scales, rate, current gyro bias
+    Stats = 0x11,  // once a second: counters
+    Text = 0x20,   // console text while logging (UTF-8, no terminator)
+};
+
+#pragma pack(push, 1)
+struct ImuPayload {
+    uint32_t t_us;      // TIM2 time of the data-ready edge
+    int16_t accel[3];   // counts; * Info.accel_scale -> m/s^2 (specific force)
+    int16_t gyro[3];    // counts; * Info.gyro_scale -> rad/s (gyro bias not removed)
+    int16_t temp;       // counts; * Info.temp_scale + Info.temp_offset -> deg C
+};
+
+struct MagPayload {
+    uint32_t t_us;      // time of the IMU sample that delivered it (AK09916 measures at 100 Hz)
+    int16_t mag[3];     // counts in the accel/gyro axes; * Info.mag_scale -> uT
+    uint8_t flags;      // bit 0: magnetic sensor overflow (values unusable)
+};
+
+struct InfoPayload {
+    uint8_t version;    // kProtocolVersion
+    uint8_t imu_id;     // 1 = ICM-20948
+    uint8_t gyro_bias_valid;  // 1 once the gyro bias has been measured at rest
+    uint8_t reserved;
+    float imu_rate_hz;
+    float accel_scale;  // m/s^2 per count
+    float gyro_scale;   // rad/s per count
+    float mag_scale;    // uT per count
+    float temp_scale;   // deg C per count
+    float temp_offset;  // deg C
+    float gyro_bias[3];  // rad/s, estimated on the board; subtract from gyro
+};
+
+struct StatsPayload {
+    uint32_t t_us;
+    uint32_t imu_samples;     // since the last Stats frame
+    uint32_t mag_samples;
+    uint32_t missed;          // data-ready edges with no read
+    uint32_t bus_errors;
+    uint32_t int_glitches;
+    uint32_t uart_dropped;    // bytes dropped since boot because the transmit buffer was full
+};
+#pragma pack(pop)
+
+inline constexpr uint8_t kImuIdIcm20948 = 1;
+inline constexpr uint8_t kMagFlagOverflow = 1U << 0;
+
+// Largest payload: Text frames are cut to this length.
+inline constexpr std::size_t kMaxPayload = 120;
+// type + payload + crc, plus COBS overhead (1 per 254 bytes, +1) and the delimiter.
+inline constexpr std::size_t kMaxFrame = 1 + kMaxPayload + 2 + 2 + 1;
+
+static_assert(sizeof(ImuPayload) == 18);
+static_assert(sizeof(MagPayload) == 11);
+static_assert(sizeof(InfoPayload) == 40);
+static_assert(sizeof(StatsPayload) == 28);
+static_assert(sizeof(InfoPayload) <= kMaxPayload);
+
+inline uint16_t crc16(const uint8_t* data, std::size_t len, uint16_t crc = 0xFFFF) {
+    for (std::size_t i = 0; i < len; ++i) {
+        crc ^= static_cast<uint16_t>(data[i] << 8);
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 0x8000) ? static_cast<uint16_t>((crc << 1) ^ 0x1021) : static_cast<uint16_t>(crc << 1);
+        }
+    }
+    return crc;
+}
+
+// Builds a complete frame (COBS-encoded, with the 0x00 delimiter) in `out`, which must hold
+// kMaxFrame bytes. Returns the frame length, or 0 if the payload is too long.
+inline std::size_t encode(FrameType type, const void* payload, std::size_t len, uint8_t* out) {
+    if (len > kMaxPayload) {
+        return 0;
+    }
+    uint8_t raw[1 + kMaxPayload + 2];
+    raw[0] = static_cast<uint8_t>(type);
+    const auto* p = static_cast<const uint8_t*>(payload);
+    for (std::size_t i = 0; i < len; ++i) {
+        raw[1 + i] = p[i];
+    }
+    const uint16_t crc = crc16(raw, 1 + len);
+    raw[1 + len] = static_cast<uint8_t>(crc & 0xFF);
+    raw[2 + len] = static_cast<uint8_t>(crc >> 8);
+    const std::size_t raw_len = len + 3;
+
+    // COBS: each code byte gives the distance to the next zero (or block end after 254 bytes).
+    std::size_t code_pos = 0;
+    std::size_t o = 1;
+    uint8_t code = 1;
+    for (std::size_t i = 0; i < raw_len; ++i) {
+        if (raw[i] == 0) {
+            out[code_pos] = code;
+            code_pos = o++;
+            code = 1;
+        } else {
+            out[o++] = raw[i];
+            if (++code == 0xFF) {
+                out[code_pos] = code;
+                code_pos = o++;
+                code = 1;
+            }
+        }
+    }
+    out[code_pos] = code;
+    out[o++] = 0x00;
+    return o;
+}
+
+}  // namespace logproto

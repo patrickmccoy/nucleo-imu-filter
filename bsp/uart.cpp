@@ -1,4 +1,5 @@
-// USART2 driver: DMA-driven transmit from a ring buffer, polled fallback for fatal errors.
+// USART2 driver: DMA-driven transmit from a ring buffer, polled fallback for fatal errors,
+// interrupt-driven receive.
 //
 // Producers (write) append at `head`; the DMA reads from `tail`. Each DMA transfer covers
 // the contiguous run [tail, head) or [tail, end of buffer); the transfer-complete interrupt
@@ -13,12 +14,13 @@ namespace bsp::uart {
 
 namespace {
 
-constexpr std::size_t kBufSize = 2048;  // power of two
+constexpr std::size_t kBufSize = 4096;  // power of two; ~44 ms at 921600 baud
 constexpr std::size_t kMask = kBufSize - 1;
 static_assert((kBufSize & kMask) == 0, "ring buffer size must be a power of two");
 
 constexpr uint32_t kDmaChannel = 4;      // USART2_TX = DMA1 Stream 6, channel 4 (RM0383 table 27)
 constexpr uint32_t kDmaIrqPriority = 6;  // >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY
+constexpr uint32_t kRxIrqPriority = 6;
 constexpr uint32_t kStream6Flags =
     DMA_HIFCR_CTCIF6 | DMA_HIFCR_CHTIF6 | DMA_HIFCR_CTEIF6 | DMA_HIFCR_CDMEIF6 | DMA_HIFCR_CFEIF6;
 
@@ -27,6 +29,10 @@ std::size_t g_head = 0;     // next byte to write
 std::size_t g_tail = 0;     // next byte the DMA will send
 std::size_t g_dma_len = 0;  // bytes in the transfer in flight, 0 when idle
 uint32_t g_dropped = 0;
+volatile RxCallback g_rx_callback = nullptr;
+volatile uint32_t g_rx_overruns = 0;
+volatile uint32_t g_rx_bytes = 0;
+volatile uint32_t g_rx_errors = 0;  // framing or noise errors
 
 class IrqLock {
 public:
@@ -75,7 +81,9 @@ void init(uint32_t baud) {
     USART2->CR1 = 0;
     USART2->BRR = (clock::kPclk1Hz + baud / 2) / baud;  // 16x oversampling
     USART2->CR3 = USART_CR3_DMAT;
-    USART2->CR1 = USART_CR1_TE | USART_CR1_RE | USART_CR1_UE;
+    USART2->CR1 = USART_CR1_TE | USART_CR1_RE | USART_CR1_RXNEIE | USART_CR1_UE;
+    NVIC_SetPriority(USART2_IRQn, kRxIrqPriority);
+    NVIC_EnableIRQ(USART2_IRQn);
 
     // DMA1 Stream 6: memory -> USART2->DR, byte transfers, memory increment, direct mode.
     DMA1_Stream6->CR = 0;
@@ -90,10 +98,14 @@ void init(uint32_t baud) {
     NVIC_EnableIRQ(DMA1_Stream6_IRQn);
 }
 
-bool write(const char* data, std::size_t len) {
+namespace {
+
+bool enqueue(const uint8_t* data, std::size_t len, bool crlf) {
     std::size_t needed = len;
-    for (std::size_t i = 0; i < len; ++i) {
-        needed += (data[i] == '\n');
+    if (crlf) {
+        for (std::size_t i = 0; i < len; ++i) {
+            needed += (data[i] == '\n');
+        }
     }
 
     IrqLock lock;
@@ -104,17 +116,33 @@ bool write(const char* data, std::size_t len) {
     }
     std::size_t h = g_head;
     for (std::size_t i = 0; i < len; ++i) {
-        if (data[i] == '\n') {
+        if (crlf && data[i] == '\n') {
             g_buf[h] = '\r';
             h = (h + 1) & kMask;
         }
-        g_buf[h] = static_cast<uint8_t>(data[i]);
+        g_buf[h] = data[i];
         h = (h + 1) & kMask;
     }
     g_head = h;
     start_dma();
     return true;
 }
+
+}  // namespace
+
+bool write(const char* data, std::size_t len) {
+    return enqueue(reinterpret_cast<const uint8_t*>(data), len, true);
+}
+
+bool write_raw(const uint8_t* data, std::size_t len) { return enqueue(data, len, false); }
+
+void set_rx_callback(RxCallback cb) { g_rx_callback = cb; }
+
+uint32_t rx_bytes() { return g_rx_bytes; }
+
+uint32_t rx_errors() { return g_rx_errors; }
+
+uint32_t rx_overruns() { return g_rx_overruns; }
 
 void write_blocking(const char* data, std::size_t len) {
     IrqLock lock;
@@ -172,6 +200,27 @@ extern "C" void DMA1_Stream6_IRQHandler() {
         g_tail = (g_tail + g_dma_len) & kMask;
         g_dma_len = 0;
         start_dma();
+    }
+}
+
+extern "C" void USART2_IRQHandler() {
+    using namespace bsp::uart;
+    const uint32_t sr = USART2->SR;
+    if (sr & (USART_SR_RXNE | USART_SR_ORE | USART_SR_FE | USART_SR_NE)) {
+        const auto byte = static_cast<uint8_t>(USART2->DR);  // reading SR then DR clears the flags
+        if (sr & USART_SR_ORE) {
+            g_rx_overruns = g_rx_overruns + 1;
+        }
+        if (sr & (USART_SR_FE | USART_SR_NE)) {
+            g_rx_errors = g_rx_errors + 1;
+        }
+        g_rx_bytes = g_rx_bytes + 1;
+        if ((sr & USART_SR_RXNE) && !(sr & USART_SR_FE)) {
+            const RxCallback cb = g_rx_callback;
+            if (cb != nullptr) {
+                cb(byte);
+            }
+        }
     }
 }
 

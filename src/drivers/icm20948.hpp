@@ -49,6 +49,11 @@ public:
         bool mag_new;                       // a magnetometer measurement not delivered before
         bool mag_overflow;                  // magnetic sensor overflow; mag_uT unusable
         std::array<float, 3> mag_uT;
+        // The same readings as raw counts (magnetometer already in the accel/gyro axes), for logging.
+        std::array<int16_t, 3> accel_raw;
+        std::array<int16_t, 3> gyro_raw;
+        int16_t temp_raw;
+        std::array<int16_t, 3> mag_raw;
     };
 
     // Resets the chip and configures it. Takes about 150 ms. Call from a task.
@@ -58,6 +63,12 @@ public:
     Error read(uint32_t t_us, Sample& out);
 
     float output_rate_hz() const { return 1125.0f / (1.0f + cfg_.rate_divider); }
+    // Count -> SI conversion factors for the raw fields of Sample.
+    float accel_scale() const { return accel_scale_; }  // m/s^2 per count
+    float gyro_scale() const { return gyro_scale_; }    // rad/s per count
+    static constexpr float kMagScale = 0.15f;           // uT per count
+    static constexpr float kTempScale = 1.0f / 333.87f; // deg C per count
+    static constexpr float kTempOffset = 21.0f;         // deg C
     bsp::i2c::Status last_bus_status() const { return bus_status_; }
     static const char* to_string(Error e);
 

@@ -7,10 +7,12 @@ through the on-board ST-LINK. Peripherals are driven at register level through t
 ## Toolchain setup (macOS)
 
 ```sh
-brew install cmake ninja openocd
+brew install cmake ninja openocd uv
 brew install --cask gcc-arm-embedded   # Arm GNU Toolchain (includes newlib + gdb); asks for sudo
 git submodule update --init
 ```
+
+`uv` runs the host tool `tools/imu.py` and installs its Python packages (pyserial, numpy) on first use.
 
 The toolchain file finds `arm-none-eabi-gcc` on `PATH`, in `$ARM_TOOLCHAIN_DIR/bin`, or under
 `/Applications/ArmGNUToolchain/*/arm-none-eabi/bin`.
@@ -21,17 +23,15 @@ The toolchain file finds `arm-none-eabi-gcc` on `PATH`, in `$ARM_TOOLCHAIN_DIR/b
 cmake --preset debug                 # or: release
 cmake --build --preset debug         # -> build/debug/nucleo-imu-filter.{elf,hex,bin,map}
 cmake --build --preset debug --target flash
-screen /dev/cu.usbmodem* 115200      # ST-LINK virtual COM port; quit with Ctrl-A K
+uv run tools/imu.py monitor          # serial console at 921600 baud; Ctrl-C quits
 ```
 
-The bring-up program blinks LD2 (PA5) at 1 Hz and prints a heartbeat once a second. Serial output is
-queued in a 2 KiB ring buffer and sent by DMA, so a print returns in microseconds; lines that do not
-fit are dropped whole and counted.
+The serial port runs at 921600 baud. macOS `screen` may refuse that rate; `tools/imu.py monitor`,
+`tio` or `picocom` handle it. Output is queued in a 4 KiB ring buffer and sent by DMA, so a print returns in
+microseconds; lines that do not fit are dropped whole and counted. LD2 (PA5) blinks at 1 Hz and a
+heartbeat line appears every 10 s.
 
-```
-nucleo-imu-filter | SYSCLK 100000000 Hz | FreeRTOS V11.3.3
-[   0] uptime    1.000 s | free heap ... B | stack headroom ... words | last print ... us | dropped 0 B
-```
+Commands typed into the console: `help`, `log on [SECONDS]`, `log off`, `cal gyro`.
 
 ## IMU wiring (ICM-20948 breakout, I2C)
 
@@ -52,6 +52,40 @@ health line every second. The breakout's own pull-ups are too weak for 400 kHz; 
 resistors, set `kFastBus = false` in `src/sensor_task.cpp` for 100 kHz and 225 Hz. An untwisted INT
 wire picks up false edges from the I2C lines; they are filtered and counted as `INT glitches`.
 
+## Calibration and logging
+
+The gyro bias is measured at every boot: keep the board still for the first 2 s (`cal gyro`
+measures it again). Accelerometer and magnetometer calibrations are fitted on the Mac and compiled
+into the firmware:
+
+```sh
+uv run tools/imu.py cal accel   # hold the board still with each axis up (+X -X +Y -Y +Z -Z), plus 2+ tilted poses
+uv run tools/imu.py cal mag     # turn the board slowly through every orientation, away from metal
+cmake --build --preset debug --target flash   # rebuild with the new calibration
+```
+
+Each writes `calibration/icm20948.json` (results and fit residuals) and regenerates
+`src/calibration_data.hpp` from it. The recordings they make stay in `logs/`, and
+`cal accel --log FILE` / `cal mag --log FILE` fit again from one.
+
+To record raw data for replay through the filters:
+
+```sh
+uv run tools/imu.py record             # until Ctrl-C; -s 30 for 30 s
+uv run tools/imu.py decode logs/X.bin  # done automatically after record
+```
+
+`record` writes `logs/log_<time>.bin` (raw frames), then `_imu.csv` (accel m/s², gyro rad/s,
+temperature), `_mag.csv` (µT) and `.json` (scale factors, gyro bias, sample rates, gaps and error
+counts). Values are SI but uncalibrated, in the ICM-20948 axes; timestamps are µs from the data-ready
+interrupt. The frame format (COBS + CRC-16, raw counts) is in `src/log_protocol.hpp`.
+
+**ST-LINK firmware V2J27 quirk.** This board's ST-LINK stops passing data from the Mac to the board
+(commands get no answer) if the log stream stops right after the Mac sends something, e.g. typing
+`log off` while logging; only unplugging the board recovers it. `tools/imu.py` therefore never sends
+`log off`: it keeps renewing a 2 s `log on 2` lease and lets the board end the stream itself. Typed
+by hand, use `log on SECONDS`. An ST-LINK firmware upgrade (ST's STSW-LINK007) is expected to fix it.
+
 ## Debug
 
 ```sh
@@ -70,9 +104,11 @@ and heap exhaustion print a message on the serial port, turn LD2 on and stop at 
 | `cmake/arm-none-eabi.cmake` | Cross toolchain file (Cortex-M4F, hard float, newlib-nano) |
 | `bsp/` | Clock (100 MHz from HSI), LED, USART2 (DMA), I2C1, TIM2 µs timer, IMU interrupt, linker script, syscalls |
 | `config/FreeRTOSConfig.h` | Kernel configuration (1 kHz tick, heap_4 48 KiB, priorities) |
-| `src/` | Application, console, sensor task, RTOS hooks, C++ runtime (`new` → FreeRTOS heap) |
+| `src/` | Application, console and commands, sensor task, calibration, binary log frames, RTOS hooks, C++ runtime (`new` → FreeRTOS heap) |
+| `calibration/` | Fitted accel/mag calibration (`icm20948.json`), source of `src/calibration_data.hpp` |
 | `src/drivers/` | ICM-20948 driver (AK09916 magnetometer read through its auxiliary I2C master) |
 | `tools/openocd.cfg` | Nucleo-F411RE ST-LINK config |
+| `tools/imu.py` | Host tool: monitor, record/decode logs, accel and mag calibration |
 | `third_party/` | Submodules: FreeRTOS-Kernel V11.3.3, ST `cmsis_device_f4` v2.6.12, `cmsis_core` |
 
 Interrupts that call FreeRTOS `...FromISR` APIs must use NVIC priority 5–15; 0–4 are never masked by the kernel.
