@@ -36,9 +36,10 @@ double d(float x) { return static_cast<double>(x); }  // printf takes doubles
 float norm(const std::array<float, 3>& v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
 
 // I2C speed and sample rate go together: a 23-byte read takes ~2.4 ms at 100 kHz and ~0.6 ms at
-// 400 kHz. 400 kHz needs stronger pull-ups than the ICM-20948 breakout has (tested: arbitration
-// lost on every transfer); add 2.2-4.7 kOhm from SDA and SCL to 3V3, then set kFastBus = true.
-constexpr bool kFastBus = false;
+// 400 kHz. 400 kHz needs stronger pull-ups than the ICM-20948 breakout has (without them every
+// transfer lost arbitration): use 2.0-4.7 kOhm from SDA and SCL to 3V3. Set kFastBus = false for a
+// bus that only has the breakout's own pull-ups.
+constexpr bool kFastBus = true;
 constexpr bsp::i2c::Speed kI2cSpeed = kFastBus ? bsp::i2c::Speed::Fast400k : bsp::i2c::Speed::Standard100k;
 constexpr uint8_t kRateDivider = kFastBus ? 1 : 4;  // 562.5 Hz : 225 Hz
 
