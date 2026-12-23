@@ -11,7 +11,13 @@ inline constexpr AccelCalibration kAccel{
     Vec3{0.9982494f, 0.9976074f, 0.9748443f},
 };
 
-// Magnetometer: not calibrated
-inline constexpr MagCalibration kMag{};
+// Magnetometer: 9149 samples, |m| spread 1.86% (mag_20261223_121350.bin, 2026-12-23)
+inline constexpr MagCalibration kMag{
+    Vec3{-32.84203f, -22.69334f, 35.5341f},
+    Mat3{Vec3{1.095759f, 0.01665107f, -0.1233286f},
+          Vec3{0.01665107f, 0.9804924f, -0.009201554f},
+          Vec3{-0.1233286f, -0.009201554f, 0.9449419f}},
+    47.90677f,
+};
 
 }  // namespace cal
