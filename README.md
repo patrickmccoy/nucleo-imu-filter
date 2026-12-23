@@ -62,6 +62,26 @@ the Release build, 19 µs in Debug. While logging, Attitude frames carry the est
 `decode` writes them to `<log>_board.csv`, in the same columns as `fusion-replay` output, so a
 replay of the log on the Mac can be compared with what the board computed.
 
+### Live 3D view
+
+```sh
+uv run tools/imu.py view            # opens http://127.0.0.1:8765/ in the browser
+uv run tools/imu.py view --record   # also saves the log to logs/view_<time>.bin
+```
+
+The page (`tools/viewer/index.html`) draws the breadboard in 3D from the board's own attitude
+estimate, with roll, pitch and heading, the gyro bias, the filter's cost and an attitude
+indicator. three.js is loaded from a CDN, so the Mac needs internet access the first time.
+
+For documentation photos:
+
+- **Zero yaw** points the model north. The camera buttons (Rear, Right, Front, Top) are fixed to
+  the compass, so after zeroing they look at the board from its own rear, right side and so on.
+  Match the camera to where the real photo is taken from.
+- **Hold** (or the space bar) freezes the display while you take the photo of the board.
+- **Light** switches to a light background, which prints better.
+- **Screenshot** saves a PNG of the view with the readouts and the attitude indicator.
+
 ## Calibration and logging
 
 The gyro bias is measured at every boot: keep the board still for the first 2 s (`cal gyro`
@@ -122,7 +142,8 @@ and heap exhaustion print a message on the serial port, turn LD2 on and stop at 
 | `calibration/` | Fitted accel/mag calibration (`icm20948.json`), source of `src/calibration_data.hpp` |
 | `src/drivers/` | ICM-20948 driver (AK09916 magnetometer read through its auxiliary I2C master) |
 | `tools/openocd.cfg` | Nucleo-F411RE ST-LINK config |
-| `tools/imu.py` | Host tool: monitor, record/decode logs, accel and mag calibration |
+| `tools/imu.py` | Host tool: monitor, record/decode logs, accel and mag calibration, live 3D view |
+| `tools/viewer/` | The live 3D attitude page served by `imu.py view` |
 | `third_party/` | Submodules: FreeRTOS-Kernel V11.3.3, ST `cmsis_device_f4` v2.6.12, `cmsis_core`, `imu-fusion` |
 
 Interrupts that call FreeRTOS `...FromISR` APIs must use NVIC priority 5–15; 0–4 are never masked by the kernel.

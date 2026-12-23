@@ -12,6 +12,7 @@ decoding, and accelerometer / magnetometer calibration.
     uv run tools/imu.py cal accel             guided six-position accelerometer calibration
     uv run tools/imu.py cal mag               magnetometer ellipsoid fit (rotate the board)
     uv run tools/imu.py cal accel --log F.bin fit from an earlier recording instead
+    uv run tools/imu.py view [--record]       live 3D attitude in the browser (tools/viewer)
 
 Calibration results go to calibration/icm20948.json, and src/calibration_data.hpp is generated
 from it; rebuild and flash the firmware to use them. The frame format is defined in
@@ -856,6 +857,14 @@ def write_header(data):
 # Commands
 
 
+def ignore_interrupts():
+    """Called once shutdown has begun: a second Ctrl-C (or SIGTERM) would cut short the careful
+    close that keeps the ST-LINK able to receive."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.stderr.write("\r\033[Kclosing (waiting for the board to end the stream)...\n")
+
+
 def cmd_monitor(args):
     port = find_port(args.port)
     ser = serial.Serial(port, BAUD, timeout=0.05)
@@ -894,9 +903,106 @@ def cmd_record(args):
         except KeyboardInterrupt:
             pass
         finally:
+            ignore_interrupts()
             link.close()
     print()
     decode(path)
+
+
+class AttitudeFeed:
+    """The latest on-board attitude estimate, shared between the serial thread and the web server."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.latest = None
+        self.times = deque(maxlen=200)
+        self.dropped = 0
+
+    def on_frame(self, ftype, p):
+        if ftype == FT_ATT and len(p) == ATT_FMT.size:
+            v = ATT_FMT.unpack(p)
+            now = time.time()
+            with self.lock:
+                self.times.append(now)
+                rate = (len(self.times) - 1) / (self.times[-1] - self.times[0]) if len(self.times) > 1 else 0.0
+                self.latest = {
+                    "t_us": v[0], "q": list(v[1:5]), "bias": [float(np.degrees(b)) for b in v[5:8]],
+                    "initialized": bool(v[8] & 1), "heading": bool(v[8] & 2), "status": v[9],
+                    "update_us": v[10] / 100, "rate": rate,
+                }
+        elif ftype == FT_STATS and len(p) == STATS_FMT.size:
+            self.dropped = STATS_FMT.unpack(p)[6]
+
+    def snapshot(self, link):
+        with self.lock:
+            if self.latest is None:
+                return None
+            return dict(self.latest, bad=link.decoder.bad, dropped=self.dropped)
+
+
+def cmd_view(args):
+    import http.server
+    import webbrowser
+
+    page_path = ROOT / "tools" / "viewer" / "index.html"  # read per request, so edits show on reload
+    feed = AttitudeFeed()
+    raw = open(Path(args.record) if args.record else new_log_path("view"), "wb") if args.record is not None else None
+    link = Link(find_port(args.port), raw_file=raw, on_frame=feed.on_frame)
+    link.start_log()
+    stopping = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path in ("/", "/index.html"):
+                page = page_path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(page)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(page)
+            elif self.path == "/stream":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    while not stopping.is_set():
+                        snap = feed.snapshot(link)
+                        if snap is not None:
+                            self.wfile.write(f"data: {json.dumps(snap)}\n\n".encode())
+                            self.wfile.flush()
+                        time.sleep(1 / 60)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            else:
+                self.send_error(404)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", args.http_port), Handler)
+    server.daemon_threads = True
+    url = f"http://127.0.0.1:{args.http_port}/"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"live attitude at {url}" + (f", recording to {raw.name}" if raw else "") + "; Ctrl-C quits")
+    if not args.no_browser:
+        webbrowser.open(url)
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        ignore_interrupts()
+        stopping.set()
+        server.shutdown()
+        link.close()
+        if raw:
+            raw.close()
+    print()
+    if raw:
+        decode(raw.name)
 
 
 def main():
@@ -916,6 +1022,11 @@ def main():
     c.add_argument("--log", help="fit from this recording instead of recording now")
     c.add_argument("-s", "--seconds", type=float, default=90, help="mag: longest recording (default 90)")
     h = sub.add_parser("header", help="regenerate src/calibration_data.hpp from the JSON")
+    v = sub.add_parser("view", help="live 3D attitude in the browser")
+    v.add_argument("--http-port", type=int, default=8765, help="local web server port (default 8765)")
+    v.add_argument("--no-browser", action="store_true", help="don't open a browser tab")
+    v.add_argument("--record", nargs="?", const="", default=None, metavar="FILE",
+                   help="also record the log (default name: logs/view_<time>.bin)")
     args = ap.parse_args()
 
     if args.cmd == "monitor":
@@ -927,6 +1038,8 @@ def main():
             decode(p)
     elif args.cmd == "cal":
         (cal_accel if args.sensor == "accel" else cal_mag)(args)
+    elif args.cmd == "view":
+        cmd_view(args)
     elif args.cmd == "header":
         write_header(json.loads(CAL_JSON.read_text()))
         print(f"wrote {CAL_HEADER.relative_to(ROOT)}")

@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>nucleo-imu-filter: live attitude</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #12161c; --panel: rgba(20, 26, 34, 0.82); --text: #e6ebf1; --muted: #8b97a6;
+    --accent: #5aa9ff; --ok: #3ccf8e; --warn: #f2b84b; --bad: #ef5f5f; --border: rgba(255,255,255,0.08);
+  }
+  body.light {
+    --bg: #f4f6f8; --panel: rgba(255, 255, 255, 0.9); --text: #1d232b; --muted: #5e6b7a;
+    --accent: #1f6fd1; --border: rgba(0,0,0,0.1);
+  }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--text);
+    font: 14px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif; }
+  #view { position: fixed; inset: 0; }
+  .panel { position: fixed; background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; backdrop-filter: blur(6px); }
+  #readout { top: 14px; left: 14px; min-width: 230px; }
+  #readout h1 { font-size: 13px; font-weight: 600; margin: 0 0 8px; color: var(--muted); letter-spacing: 0.02em; }
+  .angles { display: grid; grid-template-columns: auto 1fr; gap: 2px 14px; align-items: baseline; }
+  .angles .k { color: var(--muted); font-size: 13px; }
+  .angles .v { font: 600 26px/1.15 "SF Mono", Menlo, monospace; text-align: right; font-variant-numeric: tabular-nums; }
+  .small { margin-top: 10px; font: 12px/1.5 "SF Mono", Menlo, monospace; color: var(--muted); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--bad); }
+  .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); }
+  #controls { top: 14px; right: 14px; display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
+  #controls .row { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  button { font: 500 12px -apple-system, sans-serif; color: var(--text); background: transparent;
+    border: 1px solid var(--border); border-radius: 6px; padding: 5px 9px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  #horizon { position: fixed; right: 14px; bottom: 14px; border-radius: 10px; border: 1px solid var(--border); }
+  #hint { position: fixed; left: 14px; bottom: 14px; max-width: calc(100% - 250px); font-size: 12px; color: var(--muted); }
+  #held { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); display: none;
+    background: var(--warn); color: #1d232b; font-weight: 600; padding: 4px 12px; border-radius: 6px; }
+</style>
+</head>
+<body>
+<div id="view"></div>
+
+<div id="readout" class="panel">
+  <h1>ATTITUDE (board, NED)</h1>
+  <div class="angles">
+    <span class="k">Roll</span><span class="v" id="roll">--</span>
+    <span class="k">Pitch</span><span class="v" id="pitch">--</span>
+    <span class="k" id="yawlabel">Heading</span><span class="v" id="yaw">--</span>
+  </div>
+  <div class="small">
+    <div><span class="dot" id="linkdot"></span><span id="link">waiting for data</span></div>
+    <div id="bias">bias -- deg/s</div>
+    <div id="perf">--</div>
+  </div>
+</div>
+
+<div id="controls" class="panel">
+  <div class="row">
+    <button data-cam="iso" class="on">Angled</button><button data-cam="rear">Rear</button>
+    <button data-cam="right">Right</button><button data-cam="front">Front</button><button data-cam="top">Top</button>
+  </div>
+  <div class="row">
+    <button id="zero">Zero yaw</button><button id="hold">Hold (space)</button>
+    <button id="axes" class="on">Axes</button><button id="theme">Light</button><button id="shot">Screenshot</button>
+  </div>
+</div>
+
+<canvas id="horizon" width="190" height="190"></canvas>
+<div id="held">HELD</div>
+<div id="hint">Drag to orbit, scroll to zoom. Forward = red arrow (body x), right = green (y), down = blue (z). The camera views are fixed to the compass: press Zero yaw to point the board north so Rear/Right/Front are seen from the board's own rear, right and front.</div>
+
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+// ---- Frames ---------------------------------------------------------------------------------
+// The board reports q_nb: body (forward, right, down) -> NED. three.js is y-up, so the scene uses
+// x = east, y = up, z = south: v_three = C v_ned with C = [[0,1,0],[0,0,-1],[-1,0,0]] (a proper
+// rotation). The model is built in those coordinates for the identity pose (level, nose north),
+// and the displayed rotation is C R C^T, whose quaternion is (w, C * (x, y, z)).
+function toThree(q) {  // q = [w, x, y, z] in NED
+  return new THREE.Quaternion(q[2], -q[3], -q[1], q[0]);
+}
+function qmul(a, b) {
+  return [a[0]*b[0] - a[1]*b[1] - a[2]*b[2] - a[3]*b[3], a[0]*b[1] + a[1]*b[0] + a[2]*b[3] - a[3]*b[2],
+          a[0]*b[2] - a[1]*b[3] + a[2]*b[0] + a[3]*b[1], a[0]*b[3] + a[1]*b[2] - a[2]*b[1] + a[3]*b[0]];
+}
+function euler(q) {  // ZYX, degrees
+  const [w, x, y, z] = q, d = 180 / Math.PI;
+  return {
+    roll: Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)) * d,
+    pitch: Math.asin(Math.max(-1, Math.min(1, 2 * (w * y - z * x)))) * d,
+    yaw: Math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)) * d,
+  };
+}
+
+// ---- Scene ----------------------------------------------------------------------------------
+const container = document.getElementById("view");
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+container.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 500);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.target.set(0, 0, 0);
+
+scene.add(new THREE.HemisphereLight(0xdfe9ff, 0x404650, 1.4));
+const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+sun.position.set(-12, 30, 14);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -20, right: 20, top: 20, bottom: -20, near: 1, far: 80 });
+scene.add(sun);
+
+// Ground, grid and compass (fixed in the world; north is -z).
+const GROUND_Y = -7;
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(200, 200), new THREE.ShadowMaterial({ opacity: 0.22 }));
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = GROUND_Y;
+ground.receiveShadow = true;
+scene.add(ground);
+let grid = null;
+function makeGrid(light) {
+  if (grid) { scene.remove(grid); grid.geometry.dispose(); grid.material.dispose(); }
+  grid = light ? new THREE.GridHelper(60, 30, 0xb4bdc7, 0xdde2e7) : new THREE.GridHelper(60, 30, 0x5b6673, 0x2c333c);
+  grid.position.y = GROUND_Y + 0.01;
+  scene.add(grid);
+}
+
+function label(text, color, size = 128) {
+  const c = document.createElement("canvas");
+  c.width = c.height = size;
+  const g = c.getContext("2d");
+  g.font = `600 ${size * 0.6}px -apple-system, Helvetica, sans-serif`;
+  g.textAlign = "center"; g.textBaseline = "middle"; g.fillStyle = color;
+  g.fillText(text, size / 2, size / 2 + size * 0.04);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), depthTest: false }));
+  s.scale.set(2.4, 2.4, 1);
+  return s;
+}
+const compass = new THREE.Group();
+const ring = new THREE.Mesh(new THREE.RingGeometry(13.6, 14, 96),
+  new THREE.MeshBasicMaterial({ color: 0x7d8a99, side: THREE.DoubleSide }));
+ring.rotation.x = -Math.PI / 2;
+compass.add(ring);
+for (const [t, x, z, col] of [["N", 0, -16, "#e5484d"], ["E", 16, 0, "#8b97a6"], ["S", 0, 16, "#8b97a6"], ["W", -16, 0, "#8b97a6"]]) {
+  const s = label(t, col);
+  s.position.set(x, 0.3, z);
+  compass.add(s);
+}
+for (let i = 0; i < 36; i++) {
+  const a = (i * 10) * Math.PI / 180, long = i % 9 === 0;
+  const r0 = long ? 12.6 : 13.1;
+  const geo = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(Math.sin(a) * r0, 0, -Math.cos(a) * r0), new THREE.Vector3(Math.sin(a) * 13.6, 0, -Math.cos(a) * 13.6)]);
+  compass.add(new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0x7d8a99 })));
+}
+compass.position.y = GROUND_Y + 0.02;
+scene.add(compass);
+
+// ---- Board model (cm). Identity pose: level, forward (body x) toward -z, right (body y) toward +x.
+const board = new THREE.Group();
+scene.add(board);
+const std = (color, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.75, metalness: 0.05, ...extra });
+function box(w, h, d, mat, x = 0, y = 0, z = 0) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  m.position.set(x, y, z);
+  m.castShadow = true; m.receiveShadow = true;
+  board.add(m);
+  return m;
+}
+// Half-size breadboard: 5.5 cm wide (right), 8.3 cm long (forward), 0.85 cm thick, centred on the IMU.
+box(5.5, 0.85, 8.3, std(0xf1efe8));
+box(0.3, 0.02, 8.0, std(0xd9d6cc), 0, 0.43, 0);                 // centre channel
+for (const x of [-2.45, 2.45]) {                                  // power rails
+  box(0.08, 0.02, 7.6, std(0xd84a4a), x - 0.18, 0.43, 0);
+  box(0.08, 0.02, 7.6, std(0x3b6fd8), x + 0.18, 0.43, 0);
+}
+// Hole pattern as a canvas texture on the top face.
+{
+  const c = document.createElement("canvas"); c.width = 220; c.height = 332;
+  const g = c.getContext("2d"); g.fillStyle = "#f1efe8"; g.fillRect(0, 0, 220, 332);
+  g.fillStyle = "#4a4a44";
+  for (let r = 0; r < 30; r++) for (let k = 0; k < 10; k++) {
+    const x = 34 + k * 17.2 + (k >= 5 ? 14 : 0), y = 14 + r * 10.6;
+    g.fillRect(x - 2, y - 2, 4, 4);
+  }
+  const top = new THREE.Mesh(new THREE.PlaneGeometry(4.2, 7.9), new THREE.MeshStandardMaterial({ map: new THREE.CanvasTexture(c), roughness: 0.8 }));
+  top.rotation.x = -Math.PI / 2; top.position.y = 0.432; top.receiveShadow = true;
+  board.add(top);
+}
+// ICM-20948 breakout (purple, upside down on headers) at the centre.
+box(1.9, 0.16, 2.5, std(0x5b3fa6), 0, 1.15, 0);
+box(0.3, 0.3, 0.3, std(0x1b1b1f), 0, 0.99, 0);                   // the chip, underneath
+for (let i = 0; i < 10; i++) box(0.06, 0.65, 0.06, std(0xc9a447, { metalness: 0.8 }), -0.72 + i * 0.16, 0.75, 1.1);
+// Ribbon cable leaving the rear edge toward the Nucleo.
+box(1.7, 0.05, 3.5, std(0x9aa3ad), 0, 0.48, 5.6);
+box(1.7, 0.05, 0.4, std(0x9aa3ad), 0, 0.46, 7.4);
+// "FRONT" arrow printed on the board, pointing forward.
+{
+  const shape = new THREE.Shape();
+  shape.moveTo(0, -1.4); shape.lineTo(0.75, -0.2); shape.lineTo(0.28, -0.2); shape.lineTo(0.28, 0.9);
+  shape.lineTo(-0.28, 0.9); shape.lineTo(-0.28, -0.2); shape.lineTo(-0.75, -0.2); shape.closePath();
+  const arrow = new THREE.Mesh(new THREE.ShapeGeometry(shape), new THREE.MeshBasicMaterial({ color: 0xe5484d }));
+  arrow.rotation.x = -Math.PI / 2; arrow.position.set(0, 0.44, -2.9);
+  board.add(arrow);
+}
+// Body axes.
+const axes = new THREE.Group();
+for (const [dir, col] of [[[0, 0, -1], 0xe5484d], [[1, 0, 0], 0x30a46c], [[0, -1, 0], 0x3e63dd]]) {
+  axes.add(new THREE.ArrowHelper(new THREE.Vector3(...dir), new THREE.Vector3(0, 0, 0), 6.5, col, 0.9, 0.45));
+}
+board.add(axes);
+const xLabel = label("x", "#e5484d", 96); xLabel.position.set(0, 0, -7.4); xLabel.scale.set(1.4, 1.4, 1); axes.add(xLabel);
+const yLabel = label("y", "#30a46c", 96); yLabel.position.set(7.4, 0, 0); yLabel.scale.set(1.4, 1.4, 1); axes.add(yLabel);
+const zLabel = label("z", "#3e63dd", 96); zLabel.position.set(0, -7.4, 0); zLabel.scale.set(1.4, 1.4, 1); axes.add(zLabel);
+
+// ---- Camera presets ---------------------------------------------------------------------------
+const CAMS = {
+  iso: [14, 13, 20], rear: [0, 4, 26], right: [26, 4, 0], front: [0, 4, -26], top: [0, 30, 0.001],
+};
+function setCam(name) {
+  camera.position.set(...CAMS[name]);
+  controls.target.set(0, 0, 0);
+  controls.update();
+  document.querySelectorAll("[data-cam]").forEach(b => b.classList.toggle("on", b.dataset.cam === name));
+}
+document.querySelectorAll("[data-cam]").forEach(b => b.addEventListener("click", () => setCam(b.dataset.cam)));
+setCam("iso");
+
+// ---- Theme ----------------------------------------------------------------------------------
+function applyTheme(light) {
+  document.body.classList.toggle("light", light);
+  scene.background = new THREE.Color(light ? 0xf4f6f8 : 0x12161c);
+  makeGrid(light);
+  document.getElementById("theme").classList.toggle("on", light);
+}
+let light = false;
+document.getElementById("theme").addEventListener("click", () => applyTheme(light = !light));
+applyTheme(false);
+document.getElementById("axes").addEventListener("click", e => {
+  axes.visible = !axes.visible; e.target.classList.toggle("on", axes.visible);
+});
+
+// ---- Data -----------------------------------------------------------------------------------
+let latest = null, lastRx = 0, held = false, yawZero = 0, zeroed = false, shown = null;
+const es = new EventSource("/stream");
+es.onmessage = ev => { latest = JSON.parse(ev.data); lastRx = performance.now(); };
+
+document.getElementById("zero").addEventListener("click", e => {
+  zeroed = !zeroed;
+  yawZero = zeroed && shown ? euler(shown.q).yaw : 0;
+  e.target.classList.toggle("on", zeroed);
+  document.getElementById("yawlabel").textContent = zeroed ? "Yaw (rel.)" : "Heading";
+});
+function toggleHold() {
+  held = !held;
+  document.getElementById("hold").classList.toggle("on", held);
+  document.getElementById("held").style.display = held ? "block" : "none";
+}
+document.getElementById("hold").addEventListener("click", toggleHold);
+window.addEventListener("keydown", e => { if (e.code === "Space") { e.preventDefault(); toggleHold(); } });
+
+const fmt = (v, digits = 1) => (v >= 0 ? "+" : "") + v.toFixed(digits) + "°";
+function displayQuat(q) {  // remove the zeroed yaw, rotating about NED down
+  if (!zeroed) return q;
+  const h = -yawZero * Math.PI / 360;
+  return qmul([Math.cos(h), 0, 0, Math.sin(h)], q);
+}
+
+function updateReadout(age) {
+  const dot = document.getElementById("linkdot"), link = document.getElementById("link");
+  if (!shown) { link.textContent = "waiting for data"; return; }
+  const e = euler(displayQuat(shown.q));
+  document.getElementById("roll").textContent = fmt(e.roll);
+  document.getElementById("pitch").textContent = fmt(e.pitch);
+  const hdg = zeroed ? e.yaw : (e.yaw + 360) % 360;
+  document.getElementById("yaw").textContent = zeroed ? fmt(hdg) : hdg.toFixed(1) + "°";
+  const fresh = age < 500;
+  dot.className = "dot " + (fresh ? (shown.heading ? "ok" : "warn") : "");
+  link.textContent = fresh ? `${shown.rate.toFixed(0)} Hz from board` + (shown.heading ? "" : ", no heading") : "no data";
+  document.getElementById("bias").textContent =
+    `bias ${shown.bias.map(b => b.toFixed(3)).join(" ")} deg/s`;
+  document.getElementById("perf").textContent =
+    `filter ${shown.update_us.toFixed(1)} us | link: ${shown.bad} bad, ${shown.dropped} B dropped`;
+  drawHorizon(e);
+}
+
+// Attitude indicator: sky/ground rotated by roll, shifted by pitch; heading below.
+const hz = document.getElementById("horizon"), hg = hz.getContext("2d");
+function drawHorizon(e) {
+  const W = hz.width, R = W / 2 - 8, px = R / 45;  // 45 deg of pitch per radius
+  hg.clearRect(0, 0, W, W);
+  hg.save();
+  hg.beginPath(); hg.arc(W / 2, W / 2, R, 0, 2 * Math.PI); hg.clip();
+  hg.translate(W / 2, W / 2); hg.rotate(-e.roll * Math.PI / 180); hg.translate(0, e.pitch * px);
+  hg.fillStyle = "#4f8fd6"; hg.fillRect(-W, -2 * W, 2 * W, 2 * W);
+  hg.fillStyle = "#8a6a45"; hg.fillRect(-W, 0, 2 * W, 2 * W);
+  hg.strokeStyle = "#fff"; hg.lineWidth = 2; hg.beginPath(); hg.moveTo(-W, 0); hg.lineTo(W, 0); hg.stroke();
+  hg.lineWidth = 1; hg.fillStyle = "#fff"; hg.font = "10px -apple-system, sans-serif"; hg.textAlign = "left";
+  for (let p = -40; p <= 40; p += 10) {
+    if (!p) continue;
+    const y = -p * px, w = p % 20 ? 14 : 26;
+    hg.beginPath(); hg.moveTo(-w, y); hg.lineTo(w, y); hg.stroke();
+    if (!(p % 20)) hg.fillText(String(Math.abs(p)), w + 4, y + 3);
+  }
+  hg.restore();
+  hg.strokeStyle = "#ffcc33"; hg.lineWidth = 3;  // fixed aircraft symbol
+  hg.beginPath(); hg.moveTo(W / 2 - 40, W / 2); hg.lineTo(W / 2 - 12, W / 2); hg.lineTo(W / 2, W / 2 + 8);
+  hg.lineTo(W / 2 + 12, W / 2); hg.lineTo(W / 2 + 40, W / 2); hg.stroke();
+  hg.strokeStyle = "rgba(255,255,255,0.5)"; hg.lineWidth = 2;
+  hg.beginPath(); hg.arc(W / 2, W / 2, R, 0, 2 * Math.PI); hg.stroke();
+}
+
+// ---- Screenshot: 3D view plus the readouts, as one PNG -----------------------------------------
+document.getElementById("shot").addEventListener("click", () => {
+  renderer.render(scene, camera);
+  const src = renderer.domElement, dpr = window.devicePixelRatio;
+  const out = document.createElement("canvas"); out.width = src.width; out.height = src.height;
+  const g = out.getContext("2d");
+  g.drawImage(src, 0, 0);
+  const e = euler(displayQuat(shown ? shown.q : [1, 0, 0, 0]));
+  g.scale(dpr, dpr);
+  g.fillStyle = light ? "rgba(255,255,255,0.9)" : "rgba(20,26,34,0.85)";
+  g.fillRect(14, 14, 240, 118);
+  g.fillStyle = light ? "#1d232b" : "#e6ebf1";
+  g.font = "600 13px -apple-system, Helvetica, sans-serif"; g.fillText("ATTITUDE (board, NED)", 28, 38);
+  g.font = "600 24px Menlo, monospace";
+  const yawTxt = zeroed ? fmt(e.yaw) : ((e.yaw + 360) % 360).toFixed(1) + "°";
+  [["Roll", fmt(e.roll)], ["Pitch", fmt(e.pitch)], [zeroed ? "Yaw (rel.)" : "Heading", yawTxt]].forEach(([k, v], i) => {
+    g.font = "13px -apple-system, Helvetica, sans-serif"; g.fillText(k, 28, 66 + i * 28);
+    g.font = "600 22px Menlo, monospace"; g.textAlign = "right"; g.fillText(v, 240, 68 + i * 28); g.textAlign = "left";
+  });
+  const W = window.innerWidth, H = window.innerHeight;
+  g.drawImage(hz, W - hz.width - 14, H - hz.height - 14);
+  const a = document.createElement("a");
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  a.download = `attitude_${stamp}.png`;
+  a.href = out.toDataURL("image/png");
+  a.click();
+});
+
+// ---- Loop -----------------------------------------------------------------------------------
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+window.addEventListener("resize", resize);
+resize();
+
+function frame() {
+  requestAnimationFrame(frame);
+  if (!held && latest) shown = latest;
+  if (shown) board.quaternion.copy(toThree(displayQuat(shown.q)));
+  updateReadout(performance.now() - lastRx);
+  controls.update();
+  renderer.render(scene, camera);
+}
+frame();
+</script>
+</body>
+</html>
