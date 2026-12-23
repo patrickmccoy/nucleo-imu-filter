@@ -163,6 +163,7 @@ class Link:
         self.info = None
         self.stop = threading.Event()
         self.bytes_in = 0
+        self.text = ""  # board text not yet ended by a newline (Text frames carry up to 120 bytes)
         self.want_log = False
         self.thread = threading.Thread(target=self._run, daemon=True)
 
@@ -203,7 +204,11 @@ class Link:
                 if ftype == FT_INFO and len(payload) == INFO_FMT.size:
                     self.info = Info(payload)
                 elif ftype == FT_TEXT and self.echo_text:
-                    sys.stderr.write("\r\033[K[board] " + payload.decode(errors="replace").rstrip() + "\n")
+                    self.text += payload.decode(errors="replace").replace("\r", "")
+                    *lines, self.text = self.text.split("\n")
+                    for line in lines:
+                        if line.strip():
+                            sys.stderr.write("\r\033[K[board] " + line + "\n")
                 if self.on_frame:
                     self.on_frame(ftype, payload)
 
@@ -320,6 +325,26 @@ def print_summary(s):
         print("  warning: magnetometer above 100 Hz: duplicate samples?")
 
 
+def write_calibrated(log, cal, stem, t0):
+    """Writes the samples with calibration/icm20948.json applied and the board's gyro bias
+    removed: what the filters take as input. Needs both accel and mag calibrations."""
+    if "accel" not in cal or "mag" not in cal:
+        return False
+    a = (log["accel"] - np.array(cal["accel"]["bias_mps2"])) * np.array(cal["accel"]["scale"])
+    g = log["gyro"] - np.array(log["info"].gyro_bias)
+    ok = ~log["mag_overflow"]
+    m = (log["mag"][ok] - np.array(cal["mag"]["hard_iron_uT"])) @ np.array(cal["mag"]["soft_iron"]).T
+    with open(f"{stem}_imu_cal.csv", "w") as f:
+        f.write("t_us,ax_mps2,ay_mps2,az_mps2,gx_rps,gy_rps,gz_rps,temp_c\n")
+        for t, ai, gi, tc in zip(log["t_imu"], a, g, log["temp"]):
+            f.write(f"{t - t0},{ai[0]:.6g},{ai[1]:.6g},{ai[2]:.6g},{gi[0]:.6g},{gi[1]:.6g},{gi[2]:.6g},{tc:.3f}\n")
+    with open(f"{stem}_mag_cal.csv", "w") as f:
+        f.write("t_us,mx_uT,my_uT,mz_uT\n")
+        for t, mi in zip(log["t_mag"][ok], m):
+            f.write(f"{t - t0},{mi[0]:.6g},{mi[1]:.6g},{mi[2]:.6g}\n")
+    return True
+
+
 def decode(path, quiet=False):
     path = Path(path)
     log = read_log(path)
@@ -343,11 +368,15 @@ def decode(path, quiet=False):
         "summary": summary,
         "board_text": log["texts"],
     }
+    outputs = [f"{stem.name}_imu.csv", f"{stem.name}_mag.csv"]
     if CAL_JSON.exists():
-        meta["calibration_file"] = json.loads(CAL_JSON.read_text())
+        cal = json.loads(CAL_JSON.read_text())
+        meta["calibration_file"] = cal
+        if write_calibrated(log, cal, stem, t0):
+            outputs += [f"{stem.name}_imu_cal.csv", f"{stem.name}_mag_cal.csv"]
     Path(f"{stem}.json").write_text(json.dumps(meta, indent=2) + "\n")
     if not quiet:
-        print(f"decoded {path.name} -> {stem.name}_imu.csv, {stem.name}_mag.csv, {stem.name}.json")
+        print(f"decoded {path.name} -> {', '.join(outputs)}, {stem.name}.json")
         print_summary(summary)
     return log
 
