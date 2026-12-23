@@ -59,11 +59,15 @@ add_executable(firmware
     bsp/clock.cpp
     bsp/gpio.cpp
     bsp/i2c.cpp
+    bsp/timer.cpp
+    bsp/imu_int.cpp
     bsp/uart.cpp
     bsp/syscalls.c
     src/main.cpp
     src/console.cpp
     src/i2c_scan.cpp
+    src/sensor_task.cpp
+    src/drivers/icm20948.cpp
     src/rtos_hooks.cpp
     src/cpp_runtime.cpp)
 set_target_properties(firmware PROPERTIES OUTPUT_NAME nucleo-imu-filter)

@@ -119,14 +119,22 @@ void configure_peripheral() {
     I2C1->CR1 = I2C_CR1_PE;
 }
 
-// Ends a failed transfer: send STOP, and reset the peripheral if it is wedged.
+// Resets the peripheral, frees the bus, reconfigures. Returns false if SDA is still held low.
+bool reset_bus() {
+    RCC->APB1RSTR |= RCC_APB1RSTR_I2C1RST;
+    RCC->APB1RSTR &= ~RCC_APB1RSTR_I2C1RST;
+    const bool bus_free = recover_bus();
+    set_pins_mode(2);
+    configure_peripheral();
+    return bus_free;
+}
+
+// Ends a failed transfer: send STOP, and fully recover the bus if it is wedged.
 Status fail(Status s) {
     I2C1->CR1 |= I2C_CR1_STOP;
     I2C1->CR1 &= ~(I2C_CR1_ACK | I2C_CR1_POS);
     if (s == Status::Timeout || s == Status::BusError || s == Status::ArbitrationLost) {
-        I2C1->CR1 |= I2C_CR1_SWRST;
-        I2C1->CR1 &= ~I2C_CR1_SWRST;
-        configure_peripheral();  // SWRST clears every register
+        reset_bus();
     }
     return s;
 }
@@ -159,9 +167,6 @@ Status init(Speed speed) {
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIOBEN;
     RCC->APB1ENR |= RCC_APB1ENR_I2C1EN;
     (void)RCC->APB1ENR;
-    RCC->APB1RSTR |= RCC_APB1RSTR_I2C1RST;
-    RCC->APB1RSTR &= ~RCC_APB1RSTR_I2C1RST;
-
     // Open-drain with the internal pull-ups (~40 kOhm): only enough for short wires at 100 kHz,
     // so the breakout's own pull-ups are still expected.
     const uint32_t pins = (1U << kSclPin) | (1U << kSdaPin);
@@ -172,15 +177,14 @@ Status init(Speed speed) {
     GPIOB->AFR[1] = (GPIOB->AFR[1] & ~(GPIO_AFRH_AFSEL8 | GPIO_AFRH_AFSEL9)) |
                     (4U << GPIO_AFRH_AFSEL8_Pos) | (4U << GPIO_AFRH_AFSEL9_Pos);  // AF4 = I2C1
 
-    const bool bus_free = recover_bus();
-    set_pins_mode(2);
-    configure_peripheral();
-    return bus_free ? Status::Ok : Status::BusStuck;
+    return reset_bus() ? Status::Ok : Status::BusStuck;
 }
 
+Status recover() { return reset_bus() ? Status::Ok : Status::BusStuck; }
+
 bool probe(uint8_t addr) {
-    if (wait_not_busy() != Status::Ok) {
-        configure_peripheral();
+    if (wait_not_busy() != Status::Ok && !reset_bus()) {
+        return false;
     }
     const Status s = start_and_address(addr, false);
     if (s == Status::Ok) {
@@ -193,9 +197,8 @@ bool probe(uint8_t addr) {
 }
 
 Status write_regs(uint8_t addr, uint8_t reg, const uint8_t* data, std::size_t len) {
-    if (Status s = wait_not_busy(); s != Status::Ok) {
-        configure_peripheral();
-        return s;
+    if (wait_not_busy() != Status::Ok && !reset_bus()) {
+        return Status::BusStuck;
     }
     if (Status s = start_and_address(addr, false); s != Status::Ok) {
         return fail(s);
@@ -219,9 +222,8 @@ Status read_regs(uint8_t addr, uint8_t reg, uint8_t* data, std::size_t len) {
     if (len == 0) {
         return Status::Ok;
     }
-    if (Status s = wait_not_busy(); s != Status::Ok) {
-        configure_peripheral();
-        return s;
+    if (wait_not_busy() != Status::Ok && !reset_bus()) {
+        return Status::BusStuck;
     }
     // Write the register address.
     if (Status s = start_and_address(addr, false); s != Status::Ok) {

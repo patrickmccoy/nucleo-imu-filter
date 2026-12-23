@@ -55,6 +55,11 @@ enum class Speed : uint32_t { Standard100k = 100'000, Fast400k = 400'000 };
 // Returns BusStuck if SDA is still held low afterwards.
 Status init(Speed speed);
 
+// Full recovery after a failed transfer or a slave holding SDA low: resets the peripheral,
+// clocks the bus free (up to 9 SCL pulses + STOP) and reconfigures at the current speed.
+// Called automatically on timeouts, bus errors and lost arbitration.
+Status recover();
+
 // True if a device acknowledges `addr` (7-bit).
 bool probe(uint8_t addr);
 
@@ -62,6 +67,22 @@ bool probe(uint8_t addr);
 Status read_regs(uint8_t addr, uint8_t reg, uint8_t* data, std::size_t len);
 Status write_regs(uint8_t addr, uint8_t reg, const uint8_t* data, std::size_t len);
 }  // namespace i2c
+
+// Microsecond timestamps from TIM2 (32-bit, free-running at 1 MHz). Wraps every 71.6 min;
+// compute intervals with uint32_t subtraction.
+namespace timer {
+void init();
+uint32_t micros();
+}  // namespace timer
+
+// Data-ready interrupt from the IMU on PA8 (Arduino D7), rising edge, EXTI line 8.
+// The handler latches timer::micros() as close to the edge as possible and passes it to
+// `on_edge`, which runs in interrupt context at NVIC priority 6 (FreeRTOS FromISR APIs allowed).
+namespace imu_int {
+using Callback = void (*)(uint32_t t_us);
+void init(Callback on_edge);
+void enable(bool on);
+}  // namespace imu_int
 
 // DWT cycle counter (100 MHz): for timing code. Wraps every ~43 s; subtract as uint32_t.
 namespace cycles {

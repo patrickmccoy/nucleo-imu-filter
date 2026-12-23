@@ -33,6 +33,22 @@ nucleo-imu-filter | SYSCLK 100000000 Hz | FreeRTOS V11.3.3
 [   0] uptime    1.000 s | free heap ... B | stack headroom ... words | last print ... us | dropped 0 B
 ```
 
+## IMU wiring (ICM-20948 breakout, I2C)
+
+| Breakout | Nucleo | MCU |
+| --- | --- | --- |
+| VCC, NCS | 3V3 | |
+| GND, FSYNC | GND | |
+| SCL | D15 | PB8 (I2C1) |
+| SDA | D14 | PB9 (I2C1) |
+| INT | D7 | PA8 (EXTI8) |
+| AD0 | left as is: the board pulls it high, address 0x69 | |
+
+The firmware scans I2C1 at boot, then samples the ICM-20948 at 225 Hz on its data-ready interrupt and
+prints accel, gyro and magnetometer readings at 10 Hz plus a timing and health line every second.
+The breakout's pull-ups only allow 100 kHz; with 2.2–4.7 kΩ from SDA and SCL to 3V3, set
+`kFastBus = true` in `src/sensor_task.cpp` for 400 kHz and 562.5 Hz.
+
 ## Debug
 
 ```sh
@@ -49,9 +65,10 @@ and heap exhaustion print a message on the serial port, turn LD2 on and stop at 
 | Path | Contents |
 | --- | --- |
 | `cmake/arm-none-eabi.cmake` | Cross toolchain file (Cortex-M4F, hard float, newlib-nano) |
-| `bsp/` | Clock (100 MHz from HSI), LED, USART2 drivers, linker script, newlib syscalls |
+| `bsp/` | Clock (100 MHz from HSI), LED, USART2 (DMA), I2C1, TIM2 µs timer, IMU interrupt, linker script, syscalls |
 | `config/FreeRTOSConfig.h` | Kernel configuration (1 kHz tick, heap_4 48 KiB, priorities) |
-| `src/` | Application, thread-safe console, RTOS hooks, C++ runtime (`new` → FreeRTOS heap) |
+| `src/` | Application, console, sensor task, RTOS hooks, C++ runtime (`new` → FreeRTOS heap) |
+| `src/drivers/` | ICM-20948 driver (AK09916 magnetometer read through its auxiliary I2C master) |
 | `tools/openocd.cfg` | Nucleo-F411RE ST-LINK config |
 | `third_party/` | Submodules: FreeRTOS-Kernel V11.3.3, ST `cmsis_device_f4` v2.6.12, `cmsis_core` |
 

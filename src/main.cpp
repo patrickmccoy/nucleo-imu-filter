@@ -1,6 +1,7 @@
 // nucleo-imu-filter: toolchain bring-up.
 // Blinks LD2 and prints a heartbeat over the ST-LINK virtual COM port (115200 8N1, DMA transmit)
-// from two FreeRTOS tasks. The heartbeat reports how long the previous print call took.
+// from FreeRTOS tasks, and samples the ICM-20948 IMU on its data-ready interrupt (see sensor_task.cpp).
+// The heartbeat (every 10 s) reports how long the previous print call took.
 
 #include <cstdint>
 
@@ -8,6 +9,7 @@
 #include "board.hpp"
 #include "console.hpp"
 #include "i2c_scan.hpp"
+#include "sensor_task.hpp"
 #include "stm32f4xx.h"
 #include "task.h"
 
@@ -28,7 +30,7 @@ void heartbeat_task(void*) {
     TickType_t wake = xTaskGetTickCount();
     uint32_t last_print_cycles = 0;
     for (uint32_t n = 0;; ++n) {
-        xTaskDelayUntil(&wake, pdMS_TO_TICKS(1000));
+        xTaskDelayUntil(&wake, pdMS_TO_TICKS(10'000));
         const double uptime_s = static_cast<double>(xTaskGetTickCount()) / configTICK_RATE_HZ;
         const uint32_t t0 = bsp::cycles::now();
         console::print("[%4lu] uptime %8.3f s | free heap %u B | stack headroom %lu words | "
@@ -48,6 +50,7 @@ int main() {
     NVIC_SetPriorityGrouping(0);  // all priority bits are preemption priority (required by FreeRTOS)
     bsp::clock::init();
     bsp::cycles::init();
+    bsp::timer::init();
     bsp::led::init();
     bsp::uart::init(115200);
 
@@ -58,6 +61,8 @@ int main() {
     BaseType_t ok = xTaskCreate(blink_task, "blink", configMINIMAL_STACK_SIZE, nullptr, kBlinkPriority, nullptr);
     configASSERT(ok == pdPASS);
     ok = xTaskCreate(heartbeat_task, "heartbeat", 512, nullptr, kHeartbeatPriority, nullptr);
+    configASSERT(ok == pdPASS);
+    ok = xTaskCreate(sensor_task, "sensor", kSensorTaskStackWords, nullptr, kSensorTaskPriority, nullptr);
     configASSERT(ok == pdPASS);
 
     vTaskStartScheduler();  // does not return unless the idle/timer tasks cannot be created
