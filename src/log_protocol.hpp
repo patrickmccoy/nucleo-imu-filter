@@ -18,7 +18,7 @@
 
 namespace logproto {
 
-inline constexpr uint8_t kProtocolVersion = 2;
+inline constexpr uint8_t kProtocolVersion = 3;  // 3: filter id in Attitude frames
 
 enum class FrameType : uint8_t {
     Imu = 0x01,    // every accel/gyro sample
@@ -50,6 +50,14 @@ struct AttitudePayload {
     uint8_t flags;        // bit 0: initialized, bit 1: heading from the magnetometer
     uint8_t status;       // fusion::Status of the last IMU update
     uint16_t update_cycles;  // CPU cycles of that update (100 per us), saturated at 65535
+    uint8_t filter;       // FilterId: which estimator this is, when several run side by side
+    uint8_t reserved[3];
+};
+
+// Attitude filters, as numbered in Attitude frames (tools/imu.py FILTER_NAMES matches).
+enum class FilterId : uint8_t {
+    Mahony = 0,
+    Mekf = 1,
 };
 
 struct InfoPayload {
@@ -91,7 +99,7 @@ inline constexpr std::size_t kMaxFrame = 1 + kMaxPayload + 2 + 2 + 1;
 static_assert(sizeof(ImuPayload) == 18);
 static_assert(sizeof(MagPayload) == 11);
 static_assert(sizeof(InfoPayload) == 40);
-static_assert(sizeof(AttitudePayload) == 36);
+static_assert(sizeof(AttitudePayload) == 40);
 static_assert(sizeof(StatsPayload) == 28);
 static_assert(sizeof(InfoPayload) <= kMaxPayload);
 

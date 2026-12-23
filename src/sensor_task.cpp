@@ -127,8 +127,10 @@ struct FilterStats {
     uint32_t updates = 0;
 };
 
-void send_attitude(const fusion::AttitudeState& a, fusion::Status status, uint32_t cycles) {
+void send_attitude(logproto::FilterId filter, const fusion::AttitudeState& a, fusion::Status status,
+                   uint32_t cycles) {
     logproto::AttitudePayload p{};
+    p.filter = static_cast<uint8_t>(filter);
     p.t_us = a.t_us;
     p.q[0] = a.q_nb.w;
     p.q[1] = a.q_nb.x;
@@ -319,12 +321,12 @@ void sensor_task(void*) {
             }
             send_samples(s);
             if (filter_running && st.samples % logproto::kAttitudeLogDivider == 0) {
-                send_attitude(att, fstatus, f_cycles);
+                send_attitude(logproto::FilterId::Mahony, att, fstatus, f_cycles);
             }
         } else if (st.samples % print_every == 0) {
             if (att.initialized) {
                 const fusion::Euler e = att.q_nb.to_euler();
-                console::print("att roll %7.2f pitch %7.2f yaw %7.2f deg%s | bias %6.3f %6.3f %6.3f dps\n",
+                console::print("att mahony roll %7.2f pitch %7.2f yaw %7.2f deg%s | bias %6.3f %6.3f %6.3f dps\n",
                                d(e.roll * kRadToDeg), d(e.pitch * kRadToDeg), d(e.yaw * kRadToDeg),
                                att.heading_valid ? "" : " (no heading)", d(att.gyro_bias_rps.x * kRadToDeg),
                                d(att.gyro_bias_rps.y * kRadToDeg), d(att.gyro_bias_rps.z * kRadToDeg));

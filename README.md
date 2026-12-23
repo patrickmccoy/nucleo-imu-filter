@@ -59,7 +59,7 @@ update --init` fetches it) on every IMU sample, starting once the boot gyro bias
 console shows roll, pitch and yaw at 10 Hz (yaw is magnetic heading of the board's forward axis),
 plus the calibrated sensor readings and the filter's cost once a second: about 8 µs per update in
 the Release build, 19 µs in Debug. While logging, Attitude frames carry the estimate at 112.5 Hz;
-`decode` writes them to `<log>_board.csv`, in the same columns as `fusion-replay` output, so a
+`decode` writes them to `<log>_board_<filter>.csv`, in the same columns as `fusion-replay` output, so a
 replay of the log on the Mac can be compared with what the board computed.
 
 ### Live 3D view
@@ -81,6 +81,22 @@ For documentation photos:
 - **Hold** (or the space bar) freezes the display while you take the photo of the board.
 - **Light** switches to a light background, which prints better.
 - **Screenshot** saves a PNG of the view with the readouts and the attitude indicator.
+
+The **filter metrics** under the angles are live versions of the benchmark scores below, with one
+column per filter the board runs: the tilt error against gravity from the accelerometer (while
+the board is at rest), roll/pitch/yaw noise over the last 5 s of rest, yaw drift once at rest for
+10 s, the z gyro bias estimate and the time per update. When the board runs more than one filter,
+buttons choose which one drives the solid model; the others are drawn translucent.
+
+### Comparing filters
+
+```sh
+uv run tools/bench.py
+```
+
+replays the reference logs in `data/reference/` through every filter variant on the Mac and
+writes the scores and plots into [`docs/filter-results.md`](docs/filter-results.md). Rerun it
+after changing a filter or its gains, and commit the updated results with the change.
 
 ## Calibration and logging
 
@@ -144,6 +160,9 @@ and heap exhaustion print a message on the serial port, turn LD2 on and stop at 
 | `tools/openocd.cfg` | Nucleo-F411RE ST-LINK config |
 | `tools/imu.py` | Host tool: monitor, record/decode logs, accel and mag calibration, live 3D view |
 | `tools/viewer/` | The live 3D attitude page served by `imu.py view` |
+| `tools/bench.py` | Filter benchmark on the reference logs; writes `docs/filter-results.md` |
+| `data/reference/` | Reference recordings and the calibration they were made with |
+| `docs/` | Filter results and their plots |
 | `third_party/` | Submodules: FreeRTOS-Kernel V11.3.3, ST `cmsis_device_f4` v2.6.12, `cmsis_core`, `imu-fusion` |
 
 Interrupts that call FreeRTOS `...FromISR` APIs must use NVIC priority 5–15; 0–4 are never masked by the kernel.

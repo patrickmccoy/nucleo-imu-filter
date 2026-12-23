@@ -1,0 +1,70 @@
+{
+  "imu": "ICM-20948",
+  "accel": {
+    "bias_mps2": [
+      -0.08848419816952546,
+      -0.19022981100202077,
+      -0.06295771138216764
+    ],
+    "scale": [
+      0.9982493762784602,
+      0.9976073717351474,
+      0.9748442777142265
+    ],
+    "residual_rms_mg": 0.5398962329504161,
+    "poses": 18,
+    "source": "accel_20261223_114714.bin",
+    "date": "2026-12-23"
+  },
+  "mag": {
+    "hard_iron_uT": [
+      -32.84203153730941,
+      -22.69334057691214,
+      35.534103804072615
+    ],
+    "soft_iron": [
+      [
+        1.0957593841455766,
+        0.01665107457719996,
+        -0.12332857620416471
+      ],
+      [
+        0.016651074577199974,
+        0.9804924125660042,
+        -0.009201553613459298
+      ],
+      [
+        -0.12332857620416471,
+        -0.0092015536134593,
+        0.9449418744812873
+      ]
+    ],
+    "field_uT": 47.90676891189467,
+    "norm_spread_pct": 1.8627187916955321,
+    "samples": 9149,
+    "coverage_of_26": 23,
+    "source": "mag_20261223_121350.bin",
+    "date": "2026-12-23"
+  },
+  "mount": {
+    "chip_to_body": [
+      [
+        0,
+        -1,
+        0
+      ],
+      [
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1
+      ]
+    ],
+    "note": "body = chip_to_body * chip. Breakout mounted upside down; forward (body x) is chip -Y, right (body y) is chip +X, down (body z) is chip +Z. Ribbon cable to the Nucleo leaves at the rear."
+  },
+  "note_reference": "Snapshot of calibration/icm20948.json used to decode the reference logs in this folder (recorded 2026-12-23). Kept fixed so benchmark results stay comparable after the board is recalibrated."
+}

@@ -44,12 +44,27 @@ LOG_DIR = ROOT / "logs"
 
 BAUD = 921600
 GRAVITY = 9.80665
-PROTOCOL_VERSIONS = (1, 2)  # 2 added Attitude frames
+PROTOCOL_VERSIONS = (1, 2, 3)  # 2 added Attitude frames, 3 a filter id in them
 
 FT_IMU, FT_MAG, FT_ATT, FT_INFO, FT_STATS, FT_TEXT = 0x01, 0x02, 0x03, 0x10, 0x11, 0x20
 IMU_FMT = struct.Struct("<I3h3hh")
 MAG_FMT = struct.Struct("<I3hB")
-ATT_FMT = struct.Struct("<I4f3fBBH")
+ATT2_FMT = struct.Struct("<I4f3fBBH")      # protocol 2: Mahony only
+ATT_FMT = struct.Struct("<I4f3fBBHB3x")    # protocol 3: + filter id
+FILTER_NAMES = {0: "mahony", 1: "mekf"}    # logproto::FilterId
+
+
+def unpack_attitude(p):
+    """(t_us, qw, qx, qy, qz, bx, by, bz, flags, status, cycles, filter) from either frame version."""
+    if len(p) == ATT_FMT.size:
+        return ATT_FMT.unpack(p)
+    if len(p) == ATT2_FMT.size:
+        return ATT2_FMT.unpack(p) + (0,)
+    return None
+
+
+def filter_name(i):
+    return FILTER_NAMES.get(int(i), f"filter{int(i)}")
 INFO_FMT = struct.Struct("<BBBBffffff3f")
 STATS_FMT = struct.Struct("<7I")
 
@@ -250,8 +265,8 @@ def read_log(path):
             imu.append(IMU_FMT.unpack(p))
         elif ftype == FT_MAG and len(p) == MAG_FMT.size:
             mag.append(MAG_FMT.unpack(p))
-        elif ftype == FT_ATT and len(p) == ATT_FMT.size:
-            att.append(ATT_FMT.unpack(p))
+        elif ftype == FT_ATT and unpack_attitude(p) is not None:
+            att.append(unpack_attitude(p))
         elif ftype == FT_INFO and len(p) == INFO_FMT.size:
             infos.append(Info(p))
         elif ftype == FT_STATS and len(p) == STATS_FMT.size:
@@ -276,7 +291,7 @@ def read_log(path):
         "mag": mag[:, 1:4] * info.mag_scale,
         "mag_overflow": (mag[:, 4] & 1).astype(bool),
         "stats": np.array(stats, dtype=np.int64).reshape(-1, 7),
-        "att": np.array(att, dtype=np.float64).reshape(-1, 11),
+        "att": np.array(att, dtype=np.float64).reshape(-1, 12),
         "texts": texts,
         "frames": dec.frames,
         "bad_frames": dec.bad,
@@ -366,22 +381,35 @@ def quat_to_euler_deg(q):
 
 
 def write_attitude(att, stem, t0):
-    """The on-board filter's estimates, in the same columns as fusion-replay's output."""
+    """The on-board filters' estimates, one <log>_board_<filter>.csv each, in the same columns as
+    fusion-replay's output. Returns the file names."""
+    names = []
+    for fid in np.unique(att[:, 11]):
+        name = f"{stem.name}_board_{filter_name(fid)}.csv"
+        write_attitude_one(att[att[:, 11] == fid], stem.parent / name, t0)
+        names.append(name)
+    return names
+
+
+def write_attitude_one(att, path, t0):
     t = unwrap_us(att[:, 0].astype(np.int64))
     q = att[:, 1:5]
     e = quat_to_euler_deg(q)
     b = np.degrees(att[:, 5:8])
-    with open(f"{stem}_board.csv", "w") as f:
+    with open(path, "w") as f:
         f.write("t_us,qw,qx,qy,qz,roll_deg,pitch_deg,yaw_deg,bias_x_dps,bias_y_dps,bias_z_dps,flags,update_us\n")
         for i in range(len(att)):
             f.write(f"{t[i] - t0},{q[i,0]:.7f},{q[i,1]:.7f},{q[i,2]:.7f},{q[i,3]:.7f},{e[i,0]:.4f},{e[i,1]:.4f},"
                     f"{e[i,2]:.4f},{b[i,0]:.5f},{b[i,1]:.5f},{b[i,2]:.5f},{int(att[i,8])},{att[i,10] / 100:.2f}\n")
 
 
-def decode(path, quiet=False):
+def decode(path, quiet=False, cal_path=None, out_dir=None):
+    """Decodes a .bin log. cal_path: calibration JSON to apply (default calibration/icm20948.json);
+    out_dir: where to write the CSVs and JSON (default: next to the log)."""
     path = Path(path)
+    cal_path = Path(cal_path) if cal_path else CAL_JSON
     log = read_log(path)
-    stem = path.with_suffix("")
+    stem = (Path(out_dir) / path.stem) if out_dir else path.with_suffix("")
     t0 = log["t_imu"][0] if len(log["t_imu"]) else 0
     with open(f"{stem}_imu.csv", "w") as f:
         f.write("t_us,ax_mps2,ay_mps2,az_mps2,gx_rps,gy_rps,gz_rps,temp_c\n")
@@ -403,10 +431,9 @@ def decode(path, quiet=False):
     }
     outputs = [f"{stem.name}_imu.csv", f"{stem.name}_mag.csv"]
     if len(log["att"]):
-        write_attitude(log["att"], stem, t0)
-        outputs.append(f"{stem.name}_board.csv")
-    if CAL_JSON.exists():
-        cal = json.loads(CAL_JSON.read_text())
+        outputs += write_attitude(log["att"], stem, t0)
+    if cal_path.exists():
+        cal = json.loads(cal_path.read_text())
         meta["calibration_file"] = cal
         if write_calibrated(log, cal, stem, t0):
             outputs += [f"{stem.name}_imu_cal.csv", f"{stem.name}_mag_cal.csv"]
@@ -909,35 +936,108 @@ def cmd_record(args):
     decode(path)
 
 
-class AttitudeFeed:
-    """The latest on-board attitude estimate, shared between the serial thread and the web server."""
+class LiveFeed:
+    """Board data for the live view, shared between the serial thread and the web server: the
+    latest estimate of every filter the board runs, and live versions of the scores that
+    tools/bench.py computes on the reference logs (docs/filter-results.md), so filters can be
+    compared on the board as well as on recordings."""
 
-    def __init__(self):
+    REST_GYRO_DPS = 3.0   # same rest test as tools/bench.py
+    REST_ACCEL = 0.2
+    REST_WINDOW_S = 0.3
+    NOISE_S = 5.0         # noise over the last 5 s of rest
+    DRIFT_MIN_S = 10.0    # yaw drift once at rest this long...
+    DRIFT_MAX_S = 120.0   # ...over at most the last 2 minutes
+
+    def __init__(self, cal):
         self.lock = threading.Lock()
-        self.latest = None
-        self.times = deque(maxlen=200)
+        self.info = None
+        self.R = mount_matrix(cal)
+        acc = cal.get("accel", {})
+        self.a_bias = np.array(acc.get("bias_mps2", [0.0, 0.0, 0.0]))
+        self.a_scale = np.array(acc.get("scale", [1.0, 1.0, 1.0]))
+        self.accel = deque(maxlen=int(self.REST_WINDOW_S * 600))  # (t_s, accel in body axes)
+        self.last_moving = None  # time of the last sample that failed the rest test
+        self.filters = {}  # name -> {"latest": dict, "hist": deque of (t_s, roll, pitch, yaw), "times": deque}
         self.dropped = 0
+        self.t_last = 0.0
 
     def on_frame(self, ftype, p):
-        if ftype == FT_ATT and len(p) == ATT_FMT.size:
-            v = ATT_FMT.unpack(p)
+        if ftype == FT_INFO and len(p) == INFO_FMT.size:
+            self.info = Info(p)
+        elif ftype == FT_IMU and len(p) == IMU_FMT.size and self.info is not None:
+            v = IMU_FMT.unpack(p)
+            t = v[0] * 1e-6
+            a = ((np.array(v[1:4]) * self.info.accel_scale - self.a_bias) * self.a_scale) @ self.R.T
+            g = np.array(v[4:7]) * self.info.gyro_scale - np.array(self.info.gyro_bias)
+            moving = (np.degrees(np.linalg.norm(g)) >= self.REST_GYRO_DPS
+                      or abs(np.linalg.norm(a) - 9.80665) >= self.REST_ACCEL)
+            with self.lock:
+                if self.last_moving is None or t < self.t_last:  # start, or the us counter wrapped
+                    self.accel.clear()
+                    self.last_moving = t
+                self.accel.append((t, a))
+                self.t_last = t
+                if moving:
+                    self.last_moving = t
+        elif ftype == FT_ATT:
+            v = unpack_attitude(p)
+            if v is None:
+                return
+            name = filter_name(v[11])
+            q = np.array(v[1:5])
+            e = quat_to_euler_deg(q[None, :])[0]
             now = time.time()
             with self.lock:
-                self.times.append(now)
-                rate = (len(self.times) - 1) / (self.times[-1] - self.times[0]) if len(self.times) > 1 else 0.0
-                self.latest = {
-                    "t_us": v[0], "q": list(v[1:5]), "bias": [float(np.degrees(b)) for b in v[5:8]],
+                fl = self.filters.setdefault(name, {"hist": deque(maxlen=int(self.DRIFT_MAX_S * 120)),
+                                                    "times": deque(maxlen=200)})
+                fl["times"].append(now)
+                fl["hist"].append((v[0] * 1e-6, *e))
+                fl["latest"] = {
+                    "t_us": v[0], "q": q.tolist(), "bias": [float(np.degrees(b)) for b in v[5:8]],
                     "initialized": bool(v[8] & 1), "heading": bool(v[8] & 2), "status": v[9],
-                    "update_us": v[10] / 100, "rate": rate,
+                    "update_us": v[10] / 100,
                 }
         elif ftype == FT_STATS and len(p) == STATS_FMT.size:
             self.dropped = STATS_FMT.unpack(p)[6]
 
+    def _metrics(self, fl, rest_s, a_mean):
+        out = {"tilt_deg": None, "noise_deg": None, "drift_deg_per_min": None}
+        if not fl["hist"] or rest_s < 0.5:
+            return out
+        q = np.array(fl["latest"]["q"])
+        w, x, y, z = q
+        down = np.array([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)])
+        meas = -a_mean / np.linalg.norm(a_mean)
+        out["tilt_deg"] = float(np.degrees(np.arccos(np.clip(down @ meas, -1, 1))))
+        h = np.array(fl["hist"])
+        t_now = h[-1, 0]
+        if rest_s >= self.NOISE_S:
+            seg = h[h[:, 0] > t_now - self.NOISE_S]
+            yaw = np.degrees(np.unwrap(np.radians(seg[:, 3])))
+            out["noise_deg"] = [float(seg[:, 1].std()), float(seg[:, 2].std()), float(yaw.std())]
+        if rest_s >= self.DRIFT_MIN_S:
+            seg = h[h[:, 0] > t_now - min(rest_s, self.DRIFT_MAX_S)]
+            yaw = np.degrees(np.unwrap(np.radians(seg[:, 3])))
+            out["drift_deg_per_min"] = float(np.polyfit(seg[:, 0] - seg[0, 0], yaw, 1)[0] * 60.0)
+        return out
+
     def snapshot(self, link):
         with self.lock:
-            if self.latest is None:
+            if not self.filters:
                 return None
-            return dict(self.latest, bad=link.decoder.bad, dropped=self.dropped)
+            # At rest once no sample has moved for REST_WINDOW_S; rest_s counts from then.
+            rest_s = 0.0
+            if self.last_moving is not None:
+                rest_s = max(0.0, self.t_last - self.last_moving - self.REST_WINDOW_S)
+            win = [x[1] for x in self.accel if x[0] > self.t_last - self.REST_WINDOW_S]
+            a_mean = np.mean(win, axis=0) if win else np.array([0.0, 0.0, -9.80665])
+            filters = {}
+            for name, fl in self.filters.items():
+                ts = fl["times"]
+                rate = (len(ts) - 1) / (ts[-1] - ts[0]) if len(ts) > 1 and ts[-1] > ts[0] else 0.0
+                filters[name] = dict(fl["latest"], rate=rate, metrics=self._metrics(fl, rest_s, a_mean))
+            return {"filters": filters, "rest_s": rest_s, "bad": link.decoder.bad, "dropped": self.dropped}
 
 
 def cmd_view(args):
@@ -945,7 +1045,7 @@ def cmd_view(args):
     import webbrowser
 
     page_path = ROOT / "tools" / "viewer" / "index.html"  # read per request, so edits show on reload
-    feed = AttitudeFeed()
+    feed = LiveFeed(json.loads(CAL_JSON.read_text()) if CAL_JSON.exists() else {})
     raw = open(Path(args.record) if args.record else new_log_path("view"), "wb") if args.record is not None else None
     link = Link(find_port(args.port), raw_file=raw, on_frame=feed.on_frame)
     link.start_log()

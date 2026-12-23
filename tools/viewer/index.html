@@ -26,6 +26,13 @@
   .small { margin-top: 10px; font: 12px/1.5 "SF Mono", Menlo, monospace; color: var(--muted); }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--bad); }
   .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); }
+  .metrics { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
+  .metrics .head { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .metrics table { border-collapse: collapse; font: 12px/1.5 "SF Mono", Menlo, monospace; width: 100%; }
+  .metrics th { font: 600 11px -apple-system, sans-serif; color: var(--muted); text-align: right; padding: 0 0 2px 10px; }
+  .metrics td { text-align: right; padding: 0 0 0 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .metrics td:first-child, .metrics th:first-child { text-align: left; padding-left: 0; color: var(--muted); font: 12px -apple-system, sans-serif; }
+  .swatch { display: inline-block; width: 10px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 4px; }
   #controls { top: 14px; right: 14px; display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
   #controls .row { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
   button { font: 500 12px -apple-system, sans-serif; color: var(--text); background: transparent;
@@ -53,6 +60,10 @@
     <div id="bias">bias -- deg/s</div>
     <div id="perf">--</div>
   </div>
+  <div class="metrics">
+    <div class="head"><span>FILTER METRICS</span><span id="reststate">--</span></div>
+    <table id="mtable"></table>
+  </div>
 </div>
 
 <div id="controls" class="panel">
@@ -62,6 +73,7 @@
   </div>
   <div class="row">
     <button id="zero">Zero yaw</button><button id="hold">Hold (space)</button>
+    <span id="filterbtns" class="row"></span>
     <button id="axes" class="on">Axes</button><button id="theme">Light</button><button id="shot">Screenshot</button>
   </div>
 </div>
@@ -210,8 +222,9 @@ box(1.7, 0.05, 0.4, std(0x9aa3ad), 0, 0.46, 7.4);
 // "FRONT" arrow printed on the board, pointing forward.
 {
   const shape = new THREE.Shape();
-  shape.moveTo(0, -1.4); shape.lineTo(0.75, -0.2); shape.lineTo(0.28, -0.2); shape.lineTo(0.28, 0.9);
-  shape.lineTo(-0.28, 0.9); shape.lineTo(-0.28, -0.2); shape.lineTo(-0.75, -0.2); shape.closePath();
+  // Drawn in the shape's x-y plane; laid flat below, shape +y becomes world -z (forward).
+  shape.moveTo(0, 1.4); shape.lineTo(0.75, 0.2); shape.lineTo(0.28, 0.2); shape.lineTo(0.28, -0.9);
+  shape.lineTo(-0.28, -0.9); shape.lineTo(-0.28, 0.2); shape.lineTo(-0.75, 0.2); shape.closePath();
   const arrow = new THREE.Mesh(new THREE.ShapeGeometry(shape), new THREE.MeshBasicMaterial({ color: 0xe5484d }));
   arrow.rotation.x = -Math.PI / 2; arrow.position.set(0, 0.44, -2.9);
   board.add(arrow);
@@ -253,14 +266,50 @@ document.getElementById("axes").addEventListener("click", e => {
   axes.visible = !axes.visible; e.target.classList.toggle("on", axes.visible);
 });
 
-// ---- Data -----------------------------------------------------------------------------------
-let latest = null, lastRx = 0, held = false, yawZero = 0, zeroed = false, shown = null;
+// ---- Data ----------------------------------------------------------------------------------
+// The server sends {filters: {name: {q, bias, heading, update_us, rate, metrics}}, rest_s, bad,
+// dropped}. One filter is drawn as the solid model ("primary"); any others as translucent ones.
+const FILTER_COLORS = { mahony: "#257de0", mekf: "#00b894" };  // reference palette slots 1 and 3
+const FILTER_LABELS = { mahony: "Mahony", mekf: "MEKF" };
+let latest = null, lastRx = 0, held = false, yawZero = 0, zeroed = false, shown = null, primary = null;
+const ghosts = {};
 const es = new EventSource("/stream");
-es.onmessage = ev => { latest = JSON.parse(ev.data); lastRx = performance.now(); };
+es.onmessage = ev => {
+  latest = JSON.parse(ev.data);
+  lastRx = performance.now();
+  const names = Object.keys(latest.filters);
+  if (!primary || !latest.filters[primary]) { primary = names.includes("mahony") ? "mahony" : names[0]; renderFilterButtons(); }
+  if (names.some(n => !(n in ghosts))) renderFilterButtons();
+};
+
+function makeGhost(color) {
+  const g = board.clone(true);
+  g.traverse(o => {
+    if (o.isMesh) { o.material = new THREE.MeshStandardMaterial({ color, transparent: true, opacity: 0.28, depthWrite: false }); o.castShadow = false; }
+  });
+  g.children.filter(c => c === axes || c.type === "Group").forEach(c => g.remove(c));  // no axes on ghosts
+  g.visible = false;
+  scene.add(g);
+  return g;
+}
+function renderFilterButtons() {
+  const box = document.getElementById("filterbtns");
+  const names = latest ? Object.keys(latest.filters) : [];
+  for (const n of names) if (!(n in ghosts)) ghosts[n] = makeGhost(FILTER_COLORS[n] || "#888888");
+  box.innerHTML = "";
+  if (names.length < 2) return;
+  for (const n of names) {
+    const b = document.createElement("button");
+    b.textContent = FILTER_LABELS[n] || n;
+    b.classList.toggle("on", n === primary);
+    b.onclick = () => { primary = n; renderFilterButtons(); };
+    box.appendChild(b);
+  }
+}
 
 document.getElementById("zero").addEventListener("click", e => {
   zeroed = !zeroed;
-  yawZero = zeroed && shown ? euler(shown.q).yaw : 0;
+  yawZero = zeroed && shown ? euler(shown.filters[primary].q).yaw : 0;
   e.target.classList.toggle("on", zeroed);
   document.getElementById("yawlabel").textContent = zeroed ? "Yaw (rel.)" : "Heading";
 });
@@ -281,20 +330,38 @@ function displayQuat(q) {  // remove the zeroed yaw, rotating about NED down
 
 function updateReadout(age) {
   const dot = document.getElementById("linkdot"), link = document.getElementById("link");
-  if (!shown) { link.textContent = "waiting for data"; return; }
-  const e = euler(displayQuat(shown.q));
+  if (!shown || !shown.filters[primary]) { link.textContent = "waiting for data"; return; }
+  const f = shown.filters[primary];
+  const e = euler(displayQuat(f.q));
   document.getElementById("roll").textContent = fmt(e.roll);
   document.getElementById("pitch").textContent = fmt(e.pitch);
   const hdg = zeroed ? e.yaw : (e.yaw + 360) % 360;
   document.getElementById("yaw").textContent = zeroed ? fmt(hdg) : hdg.toFixed(1) + "°";
   const fresh = age < 500;
-  dot.className = "dot " + (fresh ? (shown.heading ? "ok" : "warn") : "");
-  link.textContent = fresh ? `${shown.rate.toFixed(0)} Hz from board` + (shown.heading ? "" : ", no heading") : "no data";
-  document.getElementById("bias").textContent =
-    `bias ${shown.bias.map(b => b.toFixed(3)).join(" ")} deg/s`;
-  document.getElementById("perf").textContent =
-    `filter ${shown.update_us.toFixed(1)} us | link: ${shown.bad} bad, ${shown.dropped} B dropped`;
+  dot.className = "dot " + (fresh ? (f.heading ? "ok" : "warn") : "");
+  link.textContent = fresh ? `${FILTER_LABELS[primary] || primary}, ${f.rate.toFixed(0)} Hz from board` + (f.heading ? "" : ", no heading") : "no data";
+  document.getElementById("bias").textContent = `bias ${f.bias.map(b => b.toFixed(3)).join(" ")} deg/s`;
+  document.getElementById("perf").textContent = `link: ${shown.bad} bad frames, ${shown.dropped} B dropped`;
+  updateMetrics();
   drawHorizon(e);
+}
+
+// Live versions of the tools/bench.py scores (docs/filter-results.md), one column per filter.
+function updateMetrics() {
+  const rest = shown.rest_s;
+  document.getElementById("reststate").textContent = rest > 0 ? `at rest ${rest.toFixed(0)} s` : "moving";
+  const names = Object.keys(shown.filters);
+  const cell = (v, d, unit = "°") => (v === null || v === undefined) ? "–" : v.toFixed(d) + unit;
+  const rows = [
+    ["Tilt vs gravity", n => cell(shown.filters[n].metrics.tilt_deg, 2)],
+    ["Noise r/p/y", n => { const x = shown.filters[n].metrics.noise_deg; return x ? x.map(v => v.toFixed(3)).join("/") + "°" : "– (5 s)"; }],
+    ["Yaw drift", n => { const x = shown.filters[n].metrics.drift_deg_per_min; return x === null ? "– (10 s)" : (x >= 0 ? "+" : "") + x.toFixed(2) + "°/min"; }],
+    ["Gyro bias z", n => cell(shown.filters[n].bias[2], 3, "°/s")],
+    ["Update", n => cell(shown.filters[n].update_us, 1, " µs")],
+  ];
+  let html = "<tr><th></th>" + names.map(n => `<th><span class="swatch" style="background:${FILTER_COLORS[n] || "#888"}"></span>${FILTER_LABELS[n] || n}</th>`).join("") + "</tr>";
+  for (const [label, fn] of rows) html += `<tr><td>${label}</td>` + names.map(n => `<td>${fn(n)}</td>`).join("") + "</tr>";
+  document.getElementById("mtable").innerHTML = html;
 }
 
 // Attitude indicator: sky/ground rotated by roll, shifted by pitch; heading below.
@@ -330,7 +397,7 @@ document.getElementById("shot").addEventListener("click", () => {
   const out = document.createElement("canvas"); out.width = src.width; out.height = src.height;
   const g = out.getContext("2d");
   g.drawImage(src, 0, 0);
-  const e = euler(displayQuat(shown ? shown.q : [1, 0, 0, 0]));
+  const e = euler(displayQuat(shown && shown.filters[primary] ? shown.filters[primary].q : [1, 0, 0, 0]));
   g.scale(dpr, dpr);
   g.fillStyle = light ? "rgba(255,255,255,0.9)" : "rgba(20,26,34,0.85)";
   g.fillRect(14, 14, 240, 118);
@@ -362,7 +429,13 @@ resize();
 function frame() {
   requestAnimationFrame(frame);
   if (!held && latest) shown = latest;
-  if (shown) board.quaternion.copy(toThree(displayQuat(shown.q)));
+  if (shown && shown.filters[primary]) {
+    board.quaternion.copy(toThree(displayQuat(shown.filters[primary].q)));
+    for (const [n, g] of Object.entries(ghosts)) {
+      g.visible = n !== primary && !!shown.filters[n];
+      if (g.visible) g.quaternion.copy(toThree(displayQuat(shown.filters[n].q)));
+    }
+  }
   updateReadout(performance.now() - lastRx);
   controls.update();
   renderer.render(scene, camera);
