@@ -44,10 +44,13 @@ nucleo-imu-filter | SYSCLK 100000000 Hz | FreeRTOS V11.3.3
 | INT | D7 | PA8 (EXTI8) |
 | AD0 | left as is: the board pulls it high, address 0x69 | |
 
-The firmware scans I2C1 at boot, then samples the ICM-20948 at 225 Hz on its data-ready interrupt and
-prints accel, gyro and magnetometer readings at 10 Hz plus a timing and health line every second.
-The breakout's pull-ups only allow 100 kHz; with 2.2–4.7 kΩ from SDA and SCL to 3V3, set
-`kFastBus = true` in `src/sensor_task.cpp` for 400 kHz and 562.5 Hz.
+Add a 2.0–4.7 kΩ pull-up from SDA and from SCL to 3V3, and twist the INT wire with a ground wire.
+
+The firmware scans I2C1 at boot, then samples the ICM-20948 at 562.5 Hz over 400 kHz I2C on its
+data-ready interrupt and prints accel, gyro and magnetometer readings at 10 Hz plus a timing and
+health line every second. The breakout's own pull-ups are too weak for 400 kHz; without the extra
+resistors, set `kFastBus = false` in `src/sensor_task.cpp` for 100 kHz and 225 Hz. An untwisted INT
+wire picks up false edges from the I2C lines; they are filtered and counted as `INT glitches`.
 
 ## Debug
 
