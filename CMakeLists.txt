@@ -50,6 +50,10 @@ set(FREERTOS_PORT GCC_ARM_CM4F CACHE STRING "FreeRTOS port")
 set(FREERTOS_HEAP 4 CACHE STRING "FreeRTOS heap implementation")
 add_subdirectory(${TP}/FreeRTOS-Kernel ${CMAKE_BINARY_DIR}/freertos EXCLUDE_FROM_ALL)
 
+# imu-fusion: the estimator library (its tests and host tools are skipped when it is a subproject).
+add_subdirectory(${TP}/imu-fusion ${CMAKE_BINARY_DIR}/imu-fusion EXCLUDE_FROM_ALL)
+target_compile_options(imu_fusion PRIVATE -fno-exceptions -fno-rtti -fno-threadsafe-statics)
+
 # ---------------------------------------------------------------------------
 # Firmware
 # ---------------------------------------------------------------------------
@@ -74,7 +78,7 @@ add_executable(firmware
     src/cpp_runtime.cpp)
 set_target_properties(firmware PROPERTIES OUTPUT_NAME nucleo-imu-filter)
 target_include_directories(firmware PRIVATE bsp src)
-target_link_libraries(firmware PRIVATE cmsis freertos_kernel)
+target_link_libraries(firmware PRIVATE cmsis freertos_kernel imu_fusion::imu_fusion)
 
 target_compile_options(firmware PRIVATE
     -Wall -Wextra -Wshadow -Wdouble-promotion -Wundef

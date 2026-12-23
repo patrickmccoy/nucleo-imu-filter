@@ -8,6 +8,7 @@
 #include "calibration_data.hpp"
 #include "console.hpp"
 #include "drivers/icm20948.hpp"
+#include "fusion/attitude/mahony.hpp"
 #include "log_protocol.hpp"
 #include "task.h"
 #include "telemetry.hpp"
@@ -109,6 +110,40 @@ struct GyroBias {
 
 cal::Vec3 sub(const cal::Vec3& a, const cal::Vec3& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
 
+fusion::Vec3 fv(const cal::Vec3& v) { return {v[0], v[1], v[2]}; }
+
+// The attitude filter. Static rather than on the task stack; only the sensor task touches it.
+fusion::Mahony::Config mahony_config() {
+    fusion::Mahony::Config c;
+    c.mag_norm_uT = cal::kMag.field_uT;  // 0 (not calibrated) disables the magnitude gate
+    return c;
+}
+fusion::Mahony g_filter{mahony_config()};
+
+struct FilterStats {
+    uint32_t imu_cycles_sum = 0;
+    uint32_t imu_cycles_max = 0;
+    uint32_t mag_cycles_max = 0;
+    uint32_t updates = 0;
+};
+
+void send_attitude(const fusion::AttitudeState& a, fusion::Status status, uint32_t cycles) {
+    logproto::AttitudePayload p{};
+    p.t_us = a.t_us;
+    p.q[0] = a.q_nb.w;
+    p.q[1] = a.q_nb.x;
+    p.q[2] = a.q_nb.y;
+    p.q[3] = a.q_nb.z;
+    p.gyro_bias[0] = a.gyro_bias_rps.x;
+    p.gyro_bias[1] = a.gyro_bias_rps.y;
+    p.gyro_bias[2] = a.gyro_bias_rps.z;
+    p.flags = static_cast<uint8_t>((a.initialized ? logproto::kAttFlagInitialized : 0) |
+                                   (a.heading_valid ? logproto::kAttFlagHeading : 0));
+    p.status = static_cast<uint8_t>(status);
+    p.update_cycles = static_cast<uint16_t>(cycles > 0xFFFF ? 0xFFFF : cycles);
+    (void)telemetry::send(logproto::FrameType::Attitude, &p, sizeof p);
+}
+
 void send_info(const drivers::Icm20948& imu, const GyroBias& gb) {
     logproto::InfoPayload p{};
     p.version = logproto::kProtocolVersion;
@@ -188,6 +223,8 @@ void sensor_task(void*) {
     GyroBias gyro_bias;
     gyro_bias.start(imu.output_rate_hz());
     bool was_logging = false;
+    bool filter_running = false;  // starts once the boot gyro bias is in (or given up on)
+    FilterStats fst;
     Stats st;
     uint32_t stats_start_us = bsp::timer::micros();
     uint32_t last_t_us = 0;
@@ -252,21 +289,48 @@ void sensor_task(void*) {
             gyro_bias.add(s.gyro_rps, s.accel_mps2);
         }
 
+        // Calibrated, in the body frame (forward, right, down).
+        const cal::Vec3 acc = cal::rotate(cal::kChipToBody, cal::kAccel.apply(s.accel_mps2));
+        const cal::Vec3 gyr = cal::rotate(cal::kChipToBody, sub(s.gyro_rps, gyro_bias.bias));
+
+        filter_running = filter_running || !gyro_bias.measuring;
+        fusion::Status fstatus = fusion::Status::NotInitialized;
+        uint32_t f_cycles = 0;
+        if (filter_running) {
+            const uint32_t f0 = bsp::cycles::now();
+            fstatus = g_filter.update_imu(fusion::ImuSample{t_us, fv(acc), fv(gyr)});
+            f_cycles = bsp::cycles::now() - f0;
+            fst.imu_cycles_sum += f_cycles;
+            fst.imu_cycles_max = f_cycles > fst.imu_cycles_max ? f_cycles : fst.imu_cycles_max;
+            ++fst.updates;
+            if (s.mag_new && !s.mag_overflow) {
+                const uint32_t m0 = bsp::cycles::now();
+                (void)g_filter.update_mag(fusion::MagSample{t_us, fv(mag)});
+                const uint32_t m_cycles = bsp::cycles::now() - m0;
+                fst.mag_cycles_max = m_cycles > fst.mag_cycles_max ? m_cycles : fst.mag_cycles_max;
+            }
+        }
+        const fusion::AttitudeState att = g_filter.state();
+
         const bool logging = telemetry::logging();
         if (logging) {
             if (!was_logging) {
                 send_info(imu, gyro_bias);
             }
             send_samples(s);
+            if (filter_running && st.samples % logproto::kAttitudeLogDivider == 0) {
+                send_attitude(att, fstatus, f_cycles);
+            }
         } else if (st.samples % print_every == 0) {
-            // Calibrated, in the body frame (forward, right, down).
-            const cal::Vec3 acc = cal::rotate(cal::kChipToBody, cal::kAccel.apply(s.accel_mps2));
-            const cal::Vec3 gyr = cal::rotate(cal::kChipToBody, sub(s.gyro_rps, gyro_bias.bias));
-            console::print("acc %7.3f %7.3f %7.3f |%6.3f| m/s2  gyr %7.2f %7.2f %7.2f dps  "
-                           "mag %6.1f %6.1f %6.1f |%5.1f| uT  %4.1f C\n",
-                           d(acc[0]), d(acc[1]), d(acc[2]), d(norm(acc)), d(gyr[0] * kRadToDeg),
-                           d(gyr[1] * kRadToDeg), d(gyr[2] * kRadToDeg), d(mag[0]), d(mag[1]), d(mag[2]),
-                           d(norm(mag)), d(s.temp_c));
+            if (att.initialized) {
+                const fusion::Euler e = att.q_nb.to_euler();
+                console::print("att roll %7.2f pitch %7.2f yaw %7.2f deg%s | bias %6.3f %6.3f %6.3f dps\n",
+                               d(e.roll * kRadToDeg), d(e.pitch * kRadToDeg), d(e.yaw * kRadToDeg),
+                               att.heading_valid ? "" : " (no heading)", d(att.gyro_bias_rps.x * kRadToDeg),
+                               d(att.gyro_bias_rps.y * kRadToDeg), d(att.gyro_bias_rps.z * kRadToDeg));
+            } else {
+                console::print("att waiting (%s)\n", fusion::to_string(fstatus));
+            }
         }
         was_logging = logging;
 
@@ -291,6 +355,16 @@ void sensor_task(void*) {
                 (void)telemetry::send(logproto::FrameType::Stats, &p, sizeof p);
                 send_info(imu, gyro_bias);
             } else {
+                console::print("acc %7.3f %7.3f %7.3f |%6.3f| m/s2  gyr %7.2f %7.2f %7.2f dps  "
+                               "mag %6.1f %6.1f %6.1f |%5.1f| uT  %4.1f C\n",
+                               d(acc[0]), d(acc[1]), d(acc[2]), d(norm(acc)), d(gyr[0] * kRadToDeg),
+                               d(gyr[1] * kRadToDeg), d(gyr[2] * kRadToDeg), d(mag[0]), d(mag[1]), d(mag[2]),
+                               d(norm(mag)), d(s.temp_c));
+                console::print("-- filter: imu update %lu us avg, %lu us max; mag update %lu us max\n",
+                               static_cast<unsigned long>(
+                                   bsp::cycles::to_us(fst.imu_cycles_sum / (fst.updates ? fst.updates : 1))),
+                               static_cast<unsigned long>(bsp::cycles::to_us(fst.imu_cycles_max)),
+                               static_cast<unsigned long>(bsp::cycles::to_us(fst.mag_cycles_max)));
                 console::print("-- imu %.1f Hz | mag %.1f Hz | missed %lu | bus errors %lu | mag overflow %lu | "
                                "INT glitches %lu | read %lu us avg, %lu max | dt %lu..%lu us\n",
                                d(static_cast<float>(st.samples) / secs), d(static_cast<float>(st.mag_samples) / secs),
@@ -302,6 +376,7 @@ void sensor_task(void*) {
                                static_cast<unsigned long>(st.dt_max_us));
             }
             st = Stats{};
+            fst = FilterStats{};
             stats_start_us = t_us;
         }
     }

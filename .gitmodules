@@ -7,3 +7,6 @@
 [submodule "third_party/cmsis_core"]
 	path = third_party/cmsis_core
 	url = https://github.com/STMicroelectronics/cmsis_core.git
+[submodule "third_party/imu-fusion"]
+	path = third_party/imu-fusion
+	url = https://github.com/patrickmccoy/imu-fusion.git

@@ -52,6 +52,16 @@ health line every second. The breakout's own pull-ups are too weak for 400 kHz; 
 resistors, set `kFastBus = false` in `src/sensor_task.cpp` for 100 kHz and 225 Hz. An untwisted INT
 wire picks up false edges from the I2C lines; they are filtered and counted as `INT glitches`.
 
+## Attitude
+
+The firmware runs the Mahony filter from `third_party/imu-fusion` (a submodule; `git submodule
+update --init` fetches it) on every IMU sample, starting once the boot gyro bias is measured. The
+console shows roll, pitch and yaw at 10 Hz (yaw is magnetic heading of the board's forward axis),
+plus the calibrated sensor readings and the filter's cost once a second: about 8 µs per update in
+the Release build, 19 µs in Debug. While logging, Attitude frames carry the estimate at 112.5 Hz;
+`decode` writes them to `<log>_board.csv`, in the same columns as `fusion-replay` output, so a
+replay of the log on the Mac can be compared with what the board computed.
+
 ## Calibration and logging
 
 The gyro bias is measured at every boot: keep the board still for the first 2 s (`cal gyro`
@@ -113,6 +123,6 @@ and heap exhaustion print a message on the serial port, turn LD2 on and stop at 
 | `src/drivers/` | ICM-20948 driver (AK09916 magnetometer read through its auxiliary I2C master) |
 | `tools/openocd.cfg` | Nucleo-F411RE ST-LINK config |
 | `tools/imu.py` | Host tool: monitor, record/decode logs, accel and mag calibration |
-| `third_party/` | Submodules: FreeRTOS-Kernel V11.3.3, ST `cmsis_device_f4` v2.6.12, `cmsis_core` |
+| `third_party/` | Submodules: FreeRTOS-Kernel V11.3.3, ST `cmsis_device_f4` v2.6.12, `cmsis_core`, `imu-fusion` |
 
 Interrupts that call FreeRTOS `...FromISR` APIs must use NVIC priority 5–15; 0–4 are never masked by the kernel.

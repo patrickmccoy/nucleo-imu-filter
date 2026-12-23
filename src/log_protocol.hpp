@@ -8,7 +8,8 @@
 //     can resynchronise after lost bytes by skipping to the next 0x00.
 //
 // Sensor values are raw counts in the ICM-20948 accel/gyro axes (the magnetometer already rotated
-// into them); the Info frame carries the scale factors to convert them to SI units. Bump
+// into them); the Info frame carries the scale factors to convert them to SI units. Attitude frames
+// carry the on-board filter's output, for comparison with a replay of the same log on the host. Bump
 // kProtocolVersion whenever a layout changes, and update tools/imu.py to match.
 #pragma once
 
@@ -17,11 +18,12 @@
 
 namespace logproto {
 
-inline constexpr uint8_t kProtocolVersion = 1;
+inline constexpr uint8_t kProtocolVersion = 2;
 
 enum class FrameType : uint8_t {
     Imu = 0x01,    // every accel/gyro sample
     Mag = 0x02,    // every new magnetometer sample
+    Attitude = 0x03,  // the on-board filter's estimate, every kAttitudeLogDivider-th IMU sample
     Info = 0x10,   // at log start and once a second: scales, rate, current gyro bias
     Stats = 0x11,  // once a second: counters
     Text = 0x20,   // console text while logging (UTF-8, no terminator)
@@ -39,6 +41,15 @@ struct MagPayload {
     uint32_t t_us;      // time of the IMU sample that delivered it (AK09916 measures at 100 Hz)
     int16_t mag[3];     // counts in the accel/gyro axes; * Info.mag_scale -> uT
     uint8_t flags;      // bit 0: magnetic sensor overflow (values unusable)
+};
+
+struct AttitudePayload {
+    uint32_t t_us;        // time of the IMU sample the estimate includes
+    float q[4];           // q_nb (w, x, y, z): body (FRD) -> NED
+    float gyro_bias[3];   // rad/s, the filter's estimate (on top of the boot gyro bias)
+    uint8_t flags;        // bit 0: initialized, bit 1: heading from the magnetometer
+    uint8_t status;       // fusion::Status of the last IMU update
+    uint16_t update_cycles;  // CPU cycles of that update (100 per us), saturated at 65535
 };
 
 struct InfoPayload {
@@ -68,6 +79,9 @@ struct StatsPayload {
 
 inline constexpr uint8_t kImuIdIcm20948 = 1;
 inline constexpr uint8_t kMagFlagOverflow = 1U << 0;
+inline constexpr uint8_t kAttFlagInitialized = 1U << 0;
+inline constexpr uint8_t kAttFlagHeading = 1U << 1;
+inline constexpr uint32_t kAttitudeLogDivider = 5;  // 112.5 Hz at 562.5 Hz
 
 // Largest payload: Text frames are cut to this length.
 inline constexpr std::size_t kMaxPayload = 120;
@@ -77,6 +91,7 @@ inline constexpr std::size_t kMaxFrame = 1 + kMaxPayload + 2 + 2 + 1;
 static_assert(sizeof(ImuPayload) == 18);
 static_assert(sizeof(MagPayload) == 11);
 static_assert(sizeof(InfoPayload) == 40);
+static_assert(sizeof(AttitudePayload) == 36);
 static_assert(sizeof(StatsPayload) == 28);
 static_assert(sizeof(InfoPayload) <= kMaxPayload);
 

@@ -43,11 +43,12 @@ LOG_DIR = ROOT / "logs"
 
 BAUD = 921600
 GRAVITY = 9.80665
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSIONS = (1, 2)  # 2 added Attitude frames
 
-FT_IMU, FT_MAG, FT_INFO, FT_STATS, FT_TEXT = 0x01, 0x02, 0x10, 0x11, 0x20
+FT_IMU, FT_MAG, FT_ATT, FT_INFO, FT_STATS, FT_TEXT = 0x01, 0x02, 0x03, 0x10, 0x11, 0x20
 IMU_FMT = struct.Struct("<I3h3hh")
 MAG_FMT = struct.Struct("<I3hB")
+ATT_FMT = struct.Struct("<I4f3fBBH")
 INFO_FMT = struct.Struct("<BBBBffffff3f")
 STATS_FMT = struct.Struct("<7I")
 
@@ -240,7 +241,7 @@ def read_log(path):
     """Decodes a raw .bin recording into arrays of SI values (uncalibrated, gyro bias not removed)."""
     dec = FrameDecoder()
     # The recording starts with the "log on" reply; frames start after its delimiter.
-    imu, mag, stats, infos, texts = [], [], [], [], []
+    imu, mag, att, stats, infos, texts = [], [], [], [], [], []
     with open(path, "rb") as f:
         data = f.read()
     for ftype, p in dec.feed(data):
@@ -248,6 +249,8 @@ def read_log(path):
             imu.append(IMU_FMT.unpack(p))
         elif ftype == FT_MAG and len(p) == MAG_FMT.size:
             mag.append(MAG_FMT.unpack(p))
+        elif ftype == FT_ATT and len(p) == ATT_FMT.size:
+            att.append(ATT_FMT.unpack(p))
         elif ftype == FT_INFO and len(p) == INFO_FMT.size:
             infos.append(Info(p))
         elif ftype == FT_STATS and len(p) == STATS_FMT.size:
@@ -257,8 +260,8 @@ def read_log(path):
     if not infos:
         sys.exit(f"{path}: no Info frame; not a log from this firmware?")
     info = infos[0]
-    if info.version != PROTOCOL_VERSION:
-        sys.exit(f"{path}: protocol version {info.version}, this tool reads {PROTOCOL_VERSION}")
+    if info.version not in PROTOCOL_VERSIONS:
+        sys.exit(f"{path}: protocol version {info.version}, this tool reads {PROTOCOL_VERSIONS}")
     imu = np.array(imu, dtype=np.int64).reshape(-1, 8)
     mag = np.array(mag, dtype=np.int64).reshape(-1, 5)
     out = {
@@ -272,6 +275,7 @@ def read_log(path):
         "mag": mag[:, 1:4] * info.mag_scale,
         "mag_overflow": (mag[:, 4] & 1).astype(bool),
         "stats": np.array(stats, dtype=np.int64).reshape(-1, 7),
+        "att": np.array(att, dtype=np.float64).reshape(-1, 11),
         "texts": texts,
         "frames": dec.frames,
         "bad_frames": dec.bad,
@@ -352,6 +356,27 @@ def write_calibrated(log, cal, stem, t0):
     return True
 
 
+def quat_to_euler_deg(q):
+    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    roll = np.arctan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
+    pitch = np.arcsin(np.clip(2 * (w * y - z * x), -1, 1))
+    yaw = np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    return np.degrees(np.column_stack([roll, pitch, yaw]))
+
+
+def write_attitude(att, stem, t0):
+    """The on-board filter's estimates, in the same columns as fusion-replay's output."""
+    t = unwrap_us(att[:, 0].astype(np.int64))
+    q = att[:, 1:5]
+    e = quat_to_euler_deg(q)
+    b = np.degrees(att[:, 5:8])
+    with open(f"{stem}_board.csv", "w") as f:
+        f.write("t_us,qw,qx,qy,qz,roll_deg,pitch_deg,yaw_deg,bias_x_dps,bias_y_dps,bias_z_dps,flags,update_us\n")
+        for i in range(len(att)):
+            f.write(f"{t[i] - t0},{q[i,0]:.7f},{q[i,1]:.7f},{q[i,2]:.7f},{q[i,3]:.7f},{e[i,0]:.4f},{e[i,1]:.4f},"
+                    f"{e[i,2]:.4f},{b[i,0]:.5f},{b[i,1]:.5f},{b[i,2]:.5f},{int(att[i,8])},{att[i,10] / 100:.2f}\n")
+
+
 def decode(path, quiet=False):
     path = Path(path)
     log = read_log(path)
@@ -376,6 +401,9 @@ def decode(path, quiet=False):
         "board_text": log["texts"],
     }
     outputs = [f"{stem.name}_imu.csv", f"{stem.name}_mag.csv"]
+    if len(log["att"]):
+        write_attitude(log["att"], stem, t0)
+        outputs.append(f"{stem.name}_board.csv")
     if CAL_JSON.exists():
         cal = json.loads(CAL_JSON.read_text())
         meta["calibration_file"] = cal
