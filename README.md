@@ -65,7 +65,10 @@ cmake --build --preset debug --target flash   # rebuild with the new calibration
 ```
 
 Each writes `calibration/icm20948.json` (results and fit residuals) and regenerates
-`src/calibration_data.hpp` from it. The recordings they make stay in `logs/`, and
+`src/calibration_data.hpp` from it. The same file holds the mounting rotation (`mount.chip_to_body`)
+from the chip's axes to the body frame (forward, right, down). The breakout sits upside down with
+the ribbon cable to the Nucleo at the rear, so forward is chip −Y, right is chip +X and down is
+chip +Z. After editing it, run `uv run tools/imu.py header` and rebuild. The recordings they make stay in `logs/`, and
 `cal accel --log FILE` / `cal mag --log FILE` fit again from one.
 
 To record raw data for replay through the filters:
@@ -77,7 +80,8 @@ uv run tools/imu.py decode logs/X.bin  # done automatically after record
 
 `record` writes `logs/log_<time>.bin` (raw frames), then `_imu.csv` (accel m/s², gyro rad/s,
 temperature), `_mag.csv` (µT) and `.json` (scale factors, gyro bias, sample rates, gaps and error
-counts). Values are SI but uncalibrated, in the ICM-20948 axes; timestamps are µs from the data-ready
+counts). Values are SI but uncalibrated, in the ICM-20948 chip axes; `_imu_cal.csv` and `_mag_cal.csv`
+have the calibration and the board's gyro bias applied and are in the body frame; timestamps are µs from the data-ready
 interrupt. The frame format (COBS + CRC-16, raw counts) is in `src/log_protocol.hpp`.
 
 **ST-LINK firmware V2J27 quirk.** This board's ST-LINK stops passing data from the Mac to the board

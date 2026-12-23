@@ -325,15 +325,22 @@ def print_summary(s):
         print("  warning: magnetometer above 100 Hz: duplicate samples?")
 
 
+def mount_matrix(cal):
+    """Chip axes -> body (FRD) axes, from calibration/icm20948.json; identity if not set."""
+    return np.array(cal.get("mount", {}).get("chip_to_body", np.eye(3)), dtype=float)
+
+
 def write_calibrated(log, cal, stem, t0):
-    """Writes the samples with calibration/icm20948.json applied and the board's gyro bias
-    removed: what the filters take as input. Needs both accel and mag calibrations."""
+    """Writes the samples with calibration/icm20948.json applied, the board's gyro bias removed and
+    the axes rotated into the body frame (FRD): what the filters take as input. Needs both accel
+    and mag calibrations."""
     if "accel" not in cal or "mag" not in cal:
         return False
-    a = (log["accel"] - np.array(cal["accel"]["bias_mps2"])) * np.array(cal["accel"]["scale"])
-    g = log["gyro"] - np.array(log["info"].gyro_bias)
+    R = mount_matrix(cal)
+    a = ((log["accel"] - np.array(cal["accel"]["bias_mps2"])) * np.array(cal["accel"]["scale"])) @ R.T
+    g = (log["gyro"] - np.array(log["info"].gyro_bias)) @ R.T
     ok = ~log["mag_overflow"]
-    m = (log["mag"][ok] - np.array(cal["mag"]["hard_iron_uT"])) @ np.array(cal["mag"]["soft_iron"]).T
+    m = ((log["mag"][ok] - np.array(cal["mag"]["hard_iron_uT"])) @ np.array(cal["mag"]["soft_iron"]).T) @ R.T
     with open(f"{stem}_imu_cal.csv", "w") as f:
         f.write("t_us,ax_mps2,ay_mps2,az_mps2,gx_rps,gy_rps,gz_rps,temp_c\n")
         for t, ai, gi, tc in zip(log["t_imu"], a, g, log["temp"]):
@@ -361,7 +368,7 @@ def decode(path, quiet=False):
     summary = summarize(log)
     meta = {
         "source": path.name,
-        "frame": "ICM-20948 accel/gyro axes; magnetometer rotated into them",
+        "frame": "_imu.csv/_mag.csv: ICM-20948 chip axes; _cal.csv: body frame (FRD) via calibration mount",
         "units": "SI, uncalibrated; gyro bias not removed (see gyro_bias_rps)",
         "t_us": "microseconds since the first IMU sample",
         **log["info"].as_dict(),
@@ -809,6 +816,10 @@ def write_header(data):
         ]
     else:
         lines += ["// Magnetometer: not calibrated", "inline constexpr MagCalibration kMag{};"]
+    R = mount_matrix(data)
+    rows = ",\n          ".join(f"Vec3{{{', '.join(fmt(v) for v in row)}}}" for row in R)
+    note = data.get("mount", {}).get("note", "not set: chip axes are the body axes")
+    lines += ["", f"// Mounting: chip axes -> body axes (FRD). {note}", f"inline constexpr Mat3 kChipToBody{{{rows}}};"]
     lines += ["", "}  // namespace cal", ""]
     CAL_HEADER.write_text("\n".join(lines))
 

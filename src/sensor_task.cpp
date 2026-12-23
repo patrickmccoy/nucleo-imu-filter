@@ -240,7 +240,7 @@ void sensor_task(void*) {
             if (s.mag_overflow) {
                 ++st.mag_overflows;
             } else {
-                mag = cal::kMag.apply(s.mag_uT);
+                mag = cal::rotate(cal::kChipToBody, cal::kMag.apply(s.mag_uT));
                 ++st.mag_samples;
             }
         }
@@ -259,8 +259,9 @@ void sensor_task(void*) {
             }
             send_samples(s);
         } else if (st.samples % print_every == 0) {
-            const cal::Vec3 acc = cal::kAccel.apply(s.accel_mps2);
-            const cal::Vec3 gyr = sub(s.gyro_rps, gyro_bias.bias);
+            // Calibrated, in the body frame (forward, right, down).
+            const cal::Vec3 acc = cal::rotate(cal::kChipToBody, cal::kAccel.apply(s.accel_mps2));
+            const cal::Vec3 gyr = cal::rotate(cal::kChipToBody, sub(s.gyro_rps, gyro_bias.bias));
             console::print("acc %7.3f %7.3f %7.3f |%6.3f| m/s2  gyr %7.2f %7.2f %7.2f dps  "
                            "mag %6.1f %6.1f %6.1f |%5.1f| uT  %4.1f C\n",
                            d(acc[0]), d(acc[1]), d(acc[2]), d(norm(acc)), d(gyr[0] * kRadToDeg),

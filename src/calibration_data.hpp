@@ -20,4 +20,9 @@ inline constexpr MagCalibration kMag{
     47.90677f,
 };
 
+// Mounting: chip axes -> body axes (FRD). body = chip_to_body * chip. Breakout mounted upside down; forward (body x) is chip -Y, right (body y) is chip +X, down (body z) is chip +Z. Ribbon cable to the Nucleo leaves at the rear.
+inline constexpr Mat3 kChipToBody{Vec3{0.0f, -1.0f, 0.0f},
+          Vec3{1.0f, 0.0f, 0.0f},
+          Vec3{0.0f, 0.0f, 1.0f}};
+
 }  // namespace cal

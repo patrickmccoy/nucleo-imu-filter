@@ -45,5 +45,25 @@
     "coverage_of_26": 23,
     "source": "mag_20261223_121350.bin",
     "date": "2026-12-23"
+  },
+  "mount": {
+    "chip_to_body": [
+      [
+        0,
+        -1,
+        0
+      ],
+      [
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1
+      ]
+    ],
+    "note": "body = chip_to_body * chip. Breakout mounted upside down; forward (body x) is chip -Y, right (body y) is chip +X, down (body z) is chip +Z. Ribbon cable to the Nucleo leaves at the rear."
   }
 }

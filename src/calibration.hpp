@@ -4,7 +4,9 @@
 //   gyro   w = w_raw - b_g                 b_g measured on the board at rest (GyroBiasEstimator)
 //   accel  a = S (a_raw - b_a)             S diagonal; fitted on the host from a six-position test
 //   mag    m = A (m_raw - h)               A symmetric 3x3 (soft iron), h hard iron; ellipsoid fit
-// The accel and mag parameters come from tools/imu.py, which writes calibration_data.hpp.
+// The accel and mag parameters come from tools/imu.py, which writes calibration_data.hpp. After
+// calibration, kChipToBody (also in calibration_data.hpp) rotates the chip axes into the body
+// frame (FRD).
 // These types mirror the imu-fusion design (calibration.hpp there) and move into that library
 // once it exists.
 #pragma once
@@ -39,6 +41,15 @@ struct MagCalibration {
         return out;
     }
 };
+
+// v' = M v
+inline Vec3 rotate(const Mat3& m, const Vec3& v) {
+    Vec3 out{};
+    for (int r = 0; r < 3; ++r) {
+        out[r] = m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2];
+    }
+    return out;
+}
 
 // Averages the gyro over a window and accepts the mean as the bias only if the board stayed
 // still: the spread of both gyro and accel must stay below the noise thresholds.
