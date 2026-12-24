@@ -267,7 +267,7 @@ document.getElementById("axes").addEventListener("click", e => {
 });
 
 // ---- Data ----------------------------------------------------------------------------------
-// The server sends {filters: {name: {q, bias, heading, update_us, rate, metrics}}, rest_s, bad,
+// The server sends {filters: {name: {q, bias, heading, update_us, rate, sigma, metrics}}, rest_s, bad,
 // dropped}. One filter is drawn as the solid model ("primary"); any others as translucent ones.
 const FILTER_COLORS = { mahony: "#257de0", mekf: "#00b894" };  // reference palette slots 1 and 3
 const FILTER_LABELS = { mahony: "Mahony", mekf: "MEKF" };
@@ -357,6 +357,9 @@ function updateMetrics() {
     ["Noise r/p/y", n => { const x = shown.filters[n].metrics.noise_deg; return x ? x.map(v => v.toFixed(3)).join("/") + "°" : "– (5 s)"; }],
     ["Yaw drift", n => { const x = shown.filters[n].metrics.drift_deg_per_min; return x === null ? "– (10 s)" : (x >= 0 ? "+" : "") + x.toFixed(2) + "°/min"; }],
     ["Gyro bias z", n => cell(shown.filters[n].bias[2], 3, "°/s")],
+    // The filter's own 1-sigma, from its covariance; filters without one show "–".
+    ["σ tilt / heading", n => { const sg = shown.filters[n].sigma; return sg ? `${sg.tilt.toFixed(2)}/${sg.heading.toFixed(2)}°` : "–"; }],
+    ["σ bias z", n => { const sg = shown.filters[n].sigma; return sg ? sg.bias_z.toFixed(3) + "°/s" : "–"; }],
     ["Update", n => cell(shown.filters[n].update_us, 1, " µs")],
   ];
   let html = "<tr><th></th>" + names.map(n => `<th><span class="swatch" style="background:${FILTER_COLORS[n] || "#888"}"></span>${FILTER_LABELS[n] || n}</th>`).join("") + "</tr>";

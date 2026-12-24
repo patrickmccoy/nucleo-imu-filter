@@ -54,13 +54,22 @@ wire picks up false edges from the I2C lines; they are filtered and counted as `
 
 ## Attitude
 
-The firmware runs the Mahony filter from `third_party/imu-fusion` (a submodule; `git submodule
-update --init` fetches it) on every IMU sample, starting once the boot gyro bias is measured. The
-console shows roll, pitch and yaw at 10 Hz (yaw is magnetic heading of the board's forward axis),
-plus the calibrated sensor readings and the filter's cost once a second: about 8 µs per update in
-the Release build, 19 µs in Debug. While logging, Attitude frames carry the estimate at 112.5 Hz;
-`decode` writes them to `<log>_board_<filter>.csv`, in the same columns as `fusion-replay` output, so a
-replay of the log on the Mac can be compared with what the board computed.
+The firmware runs two attitude filters from `third_party/imu-fusion` (a submodule; `git submodule
+update --init` fetches it) side by side on every IMU sample, starting once the boot gyro bias is
+measured: the Mahony filter and the MEKF (multiplicative extended Kalman filter), so they can be
+compared live. The console shows each one's roll, pitch and yaw at 10 Hz (`att mahony`, `att mekf`;
+yaw is the magnetic heading of the board's forward axis, and the MEKF line adds its 1σ tilt and
+heading uncertainty), plus the calibrated sensor readings and each filter's cost once a second. In
+the Release build Mahony takes about 8 µs per update and the MEKF 45 µs (2.5% of the CPU).
+
+While logging, each filter sends an Attitude frame at 112.5 Hz (log protocol 4: estimate, bias,
+filter id and the MEKF's uncertainties). `decode` writes one `<log>_board_<filter>.csv` per filter,
+in the same columns as `fusion-replay` output, so a replay of the log on the Mac can be compared
+with what the board computed.
+
+To build the firmware against a working copy of the library before its changes are committed:
+`cmake --preset release -DIMU_FUSION_DIR=$HOME/code/imu-fusion` (configure again without it, or
+with `-UIMU_FUSION_DIR`, to go back to the submodule).
 
 ### Live 3D view
 
@@ -85,7 +94,8 @@ For documentation photos:
 The **filter metrics** under the angles are live versions of the benchmark scores below, with one
 column per filter the board runs: the tilt error against gravity from the accelerometer (while
 the board is at rest), roll/pitch/yaw noise over the last 5 s of rest, yaw drift once at rest for
-10 s, the z gyro bias estimate and the time per update. When the board runs more than one filter,
+10 s, the z gyro bias estimate, the filter's own 1σ uncertainty (MEKF only) and the time per
+update. When the board runs more than one filter,
 buttons choose which one drives the solid model; the others are drawn translucent.
 
 ### Comparing filters
@@ -96,7 +106,8 @@ uv run tools/bench.py
 
 replays the reference logs in `data/reference/` through every filter variant on the Mac and
 writes the scores and plots into [`docs/filter-results.md`](docs/filter-results.md). Rerun it
-after changing a filter or its gains, and commit the updated results with the change.
+after changing a filter or its gains, and commit the updated results with the change. To try a
+library change before it is committed, `uv run tools/bench.py --fusion-src ~/code/imu-fusion`.
 
 ## Calibration and logging
 

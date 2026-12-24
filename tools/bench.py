@@ -28,7 +28,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 REF = ROOT / "data" / "reference"
 BUILD = ROOT / "build" / "bench"
-FUSION_SRC = ROOT / "third_party" / "imu-fusion"
+DEFAULT_FUSION_SRC = ROOT / "third_party" / "imu-fusion"
+FUSION_SRC = DEFAULT_FUSION_SRC  # --fusion-src replaces it
 DOC = ROOT / "docs" / "filter-results.md"
 DOC_JSON = ROOT / "docs" / "filter-results.json"
 IMG = ROOT / "docs" / "img"
@@ -42,6 +43,7 @@ VARIANTS = [
     {"key": "mahony", "name": "Mahony", "filter": "mahony", "args": [], "color": "#257de0"},
     {"key": "mahony_nomag", "name": "Mahony, no magnetometer", "filter": "mahony", "args": ["--no-mag"],
      "color": "#f47230"},
+    {"key": "mekf", "name": "MEKF", "filter": "mekf", "args": [], "color": "#00b894"},
 ]
 
 G = 9.80665
@@ -64,7 +66,7 @@ def load_imu_tool():
 
 
 def build_replay():
-    out = BUILD / "fusion"
+    out = BUILD / ("fusion" if FUSION_SRC == DEFAULT_FUSION_SRC else "fusion-dev")
     if not (out / "build.ninja").exists():
         subprocess.run(["cmake", "-S", FUSION_SRC, "-B", out, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"],
                        check=True, stdout=subprocess.DEVNULL)
@@ -304,7 +306,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--no-docs", action="store_true", help="print the tables; don't touch docs/")
     ap.add_argument("--replay", help="use this fusion-replay instead of building one")
+    ap.add_argument("--fusion-src", help="build fusion-replay from this imu-fusion checkout instead of the "
+                    "submodule (to try library changes before they are committed)")
     args = ap.parse_args()
+    if args.fusion_src:
+        global FUSION_SRC
+        FUSION_SRC = Path(args.fusion_src).expanduser().resolve()
 
     BUILD.mkdir(parents=True, exist_ok=True)
     replay = Path(args.replay) if args.replay else build_replay()

@@ -18,7 +18,7 @@
 
 namespace logproto {
 
-inline constexpr uint8_t kProtocolVersion = 3;  // 3: filter id in Attitude frames
+inline constexpr uint8_t kProtocolVersion = 4;  // 3: filter id in Attitude frames; 4: uncertainties
 
 enum class FrameType : uint8_t {
     Imu = 0x01,    // every accel/gyro sample
@@ -52,6 +52,10 @@ struct AttitudePayload {
     uint16_t update_cycles;  // CPU cycles of that update (100 per us), saturated at 65535
     uint8_t filter;       // FilterId: which estimator this is, when several run side by side
     uint8_t reserved[3];
+    // 1-sigma uncertainties (rad, rad/s) from filters that keep a covariance; 0 from the others.
+    float tilt_sigma;
+    float heading_sigma;
+    float gyro_bias_sigma_z;
 };
 
 // Attitude filters, as numbered in Attitude frames (tools/imu.py FILTER_NAMES matches).
@@ -99,7 +103,8 @@ inline constexpr std::size_t kMaxFrame = 1 + kMaxPayload + 2 + 2 + 1;
 static_assert(sizeof(ImuPayload) == 18);
 static_assert(sizeof(MagPayload) == 11);
 static_assert(sizeof(InfoPayload) == 40);
-static_assert(sizeof(AttitudePayload) == 40);
+static_assert(sizeof(AttitudePayload) == 52);
+static_assert(sizeof(AttitudePayload) <= kMaxPayload);
 static_assert(sizeof(StatsPayload) == 28);
 static_assert(sizeof(InfoPayload) <= kMaxPayload);
 

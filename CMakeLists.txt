@@ -51,7 +51,9 @@ set(FREERTOS_HEAP 4 CACHE STRING "FreeRTOS heap implementation")
 add_subdirectory(${TP}/FreeRTOS-Kernel ${CMAKE_BINARY_DIR}/freertos EXCLUDE_FROM_ALL)
 
 # imu-fusion: the estimator library (its tests and host tools are skipped when it is a subproject).
-add_subdirectory(${TP}/imu-fusion ${CMAKE_BINARY_DIR}/imu-fusion EXCLUDE_FROM_ALL)
+# IMU_FUSION_DIR can point at another checkout to try library changes before they are committed.
+set(IMU_FUSION_DIR ${TP}/imu-fusion CACHE PATH "imu-fusion source directory")
+add_subdirectory(${IMU_FUSION_DIR} ${CMAKE_BINARY_DIR}/imu-fusion EXCLUDE_FROM_ALL)
 target_compile_options(imu_fusion PRIVATE -fno-exceptions -fno-rtti -fno-threadsafe-statics)
 
 # ---------------------------------------------------------------------------

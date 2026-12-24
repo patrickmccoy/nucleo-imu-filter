@@ -44,22 +44,27 @@ LOG_DIR = ROOT / "logs"
 
 BAUD = 921600
 GRAVITY = 9.80665
-PROTOCOL_VERSIONS = (1, 2, 3)  # 2 added Attitude frames, 3 a filter id in them
+PROTOCOL_VERSIONS = (1, 2, 3, 4)  # 2 added Attitude frames, 3 a filter id in them, 4 uncertainties
 
 FT_IMU, FT_MAG, FT_ATT, FT_INFO, FT_STATS, FT_TEXT = 0x01, 0x02, 0x03, 0x10, 0x11, 0x20
 IMU_FMT = struct.Struct("<I3h3hh")
 MAG_FMT = struct.Struct("<I3hB")
 ATT2_FMT = struct.Struct("<I4f3fBBH")      # protocol 2: Mahony only
-ATT_FMT = struct.Struct("<I4f3fBBHB3x")    # protocol 3: + filter id
+ATT3_FMT = struct.Struct("<I4f3fBBHB3x")   # protocol 3: + filter id
+ATT_FMT = struct.Struct("<I4f3fBBHB3x3f")  # protocol 4: + tilt, heading and z bias sigma
+ATT_FIELDS = 15
 FILTER_NAMES = {0: "mahony", 1: "mekf"}    # logproto::FilterId
 
 
 def unpack_attitude(p):
-    """(t_us, qw, qx, qy, qz, bx, by, bz, flags, status, cycles, filter) from either frame version."""
+    """(t_us, qw, qx, qy, qz, bx, by, bz, flags, status, cycles, filter, tilt_sigma, heading_sigma,
+    bias_sigma_z) from any frame version; older frames get filter 0 (Mahony) and zero sigmas."""
     if len(p) == ATT_FMT.size:
         return ATT_FMT.unpack(p)
+    if len(p) == ATT3_FMT.size:
+        return ATT3_FMT.unpack(p) + (0.0, 0.0, 0.0)
     if len(p) == ATT2_FMT.size:
-        return ATT2_FMT.unpack(p) + (0,)
+        return ATT2_FMT.unpack(p) + (0, 0.0, 0.0, 0.0)
     return None
 
 
@@ -291,7 +296,7 @@ def read_log(path):
         "mag": mag[:, 1:4] * info.mag_scale,
         "mag_overflow": (mag[:, 4] & 1).astype(bool),
         "stats": np.array(stats, dtype=np.int64).reshape(-1, 7),
-        "att": np.array(att, dtype=np.float64).reshape(-1, 12),
+        "att": np.array(att, dtype=np.float64).reshape(-1, ATT_FIELDS),
         "texts": texts,
         "frames": dec.frames,
         "bad_frames": dec.bad,
@@ -396,11 +401,14 @@ def write_attitude_one(att, path, t0):
     q = att[:, 1:5]
     e = quat_to_euler_deg(q)
     b = np.degrees(att[:, 5:8])
+    sg = np.degrees(att[:, 12:15])
     with open(path, "w") as f:
-        f.write("t_us,qw,qx,qy,qz,roll_deg,pitch_deg,yaw_deg,bias_x_dps,bias_y_dps,bias_z_dps,flags,update_us\n")
+        f.write("t_us,qw,qx,qy,qz,roll_deg,pitch_deg,yaw_deg,bias_x_dps,bias_y_dps,bias_z_dps,flags,update_us,"
+                "tilt_sigma_deg,heading_sigma_deg,bias_sigma_z_dps\n")
         for i in range(len(att)):
             f.write(f"{t[i] - t0},{q[i,0]:.7f},{q[i,1]:.7f},{q[i,2]:.7f},{q[i,3]:.7f},{e[i,0]:.4f},{e[i,1]:.4f},"
-                    f"{e[i,2]:.4f},{b[i,0]:.5f},{b[i,1]:.5f},{b[i,2]:.5f},{int(att[i,8])},{att[i,10] / 100:.2f}\n")
+                    f"{e[i,2]:.4f},{b[i,0]:.5f},{b[i,1]:.5f},{b[i,2]:.5f},{int(att[i,8])},{att[i,10] / 100:.2f},"
+                    f"{sg[i,0]:.4f},{sg[i,1]:.4f},{sg[i,2]:.5f}\n")
 
 
 def decode(path, quiet=False, cal_path=None, out_dir=None):
@@ -997,6 +1005,9 @@ class LiveFeed:
                     "t_us": v[0], "q": q.tolist(), "bias": [float(np.degrees(b)) for b in v[5:8]],
                     "initialized": bool(v[8] & 1), "heading": bool(v[8] & 2), "status": v[9],
                     "update_us": v[10] / 100,
+                    # 1-sigma from filters with a covariance (None from the others)
+                    "sigma": ({"tilt": float(np.degrees(v[12])), "heading": float(np.degrees(v[13])),
+                               "bias_z": float(np.degrees(v[14]))} if v[12] > 0 else None),
                 }
         elif ftype == FT_STATS and len(p) == STATS_FMT.size:
             self.dropped = STATS_FMT.unpack(p)[6]
