@@ -4,6 +4,10 @@ Real-time attitude and altitude estimator using a raw 9-DoF IMU on a Nucleo-F411
 Firmware is C++20 on FreeRTOS, built with CMake + the Arm GNU Toolchain and flashed/debugged with OpenOCD
 through the on-board ST-LINK. Peripherals are driven at register level through the CMSIS device headers (no HAL).
 
+![The phase 1 prototype: Nucleo-F411RE and ICM-20948 breakout](docs/img/phase1-overview.jpg)
+
+Photos and notes on the hardware build are in [docs/phase1-prototype.md](docs/phase1-prototype.md).
+
 ## Toolchain setup (macOS)
 
 ```sh
@@ -42,9 +46,10 @@ Commands typed into the console: `help`, `log on [SECONDS]`, `log off`, `cal gyr
 | SCL | D15 | PB8 (I2C1) |
 | SDA | D14 | PB9 (I2C1) |
 | INT | D7 | PA8 (EXTI8) |
-| AD0 | left as is: the board pulls it high, address 0x69 | |
+| AD0 | 3V3, which sets I2C address 0x69 | |
 
 Add a 2.0–4.7 kΩ pull-up from SDA and from SCL to 3V3, and twist the INT wire with a ground wire.
+Each build phase keeps its own as-built wiring and photos, starting with [docs/phase1-prototype.md](docs/phase1-prototype.md).
 
 The firmware scans I2C1 at boot, then samples the ICM-20948 at 562.5 Hz over 400 kHz I2C on its
 data-ready interrupt and prints accel, gyro and magnetometer readings at 10 Hz plus a timing and
@@ -173,7 +178,8 @@ and heap exhaustion print a message on the serial port, turn LD2 on and stop at 
 | `tools/viewer/` | The live 3D attitude page served by `imu.py view` |
 | `tools/bench.py` | Filter benchmark on the reference logs; writes `docs/filter-results.md` |
 | `data/reference/` | Reference recordings and the calibration they were made with |
-| `docs/` | Filter results and their plots |
+| `tools/prep_image.py` | Rotates, shrinks and strips metadata from photos for `docs/img` |
+| `docs/` | Filter results and their plots, hardware build notes and photos |
 | `third_party/` | Submodules: FreeRTOS-Kernel V11.3.3, ST `cmsis_device_f4` v2.6.12, `cmsis_core`, `imu-fusion` |
 
 Interrupts that call FreeRTOS `...FromISR` APIs must use NVIC priority 5–15; 0–4 are never masked by the kernel.
