@@ -21,6 +21,8 @@ constexpr KnownChip kKnown[] = {
     {0x6B, 0x0F, 0x6C, "LSM6DSOX (SA0 high)"},
     {0x1C, 0x0F, 0x3D, "LIS3MDL (SA1 low)"},
     {0x1E, 0x0F, 0x3D, "LIS3MDL (SA1 high)"},
+    {0x76, 0x00, 0x50, "BMP388 (SDO low)"},
+    {0x77, 0x00, 0x50, "BMP388 (SDO high)"},
 };
 
 void identify(uint8_t addr) {

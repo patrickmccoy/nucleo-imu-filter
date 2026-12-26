@@ -19,7 +19,7 @@ this setup. Photos taken 2026-12-26, before the BMP388 barometer was added.
 
 ## Wiring
 
-As built for phase 1. The [README](../README.md#imu-wiring-icm-20948-breakout-i2c) always has the
+As built for phase 1. The [README](../README.md#sensor-wiring-i2c1) always has the
 current wiring; this table stays as a record of this build.
 
 | Breakout | Nucleo | MCU |

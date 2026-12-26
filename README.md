@@ -37,7 +37,9 @@ heartbeat line appears every 10 s.
 
 Commands typed into the console: `help`, `log on [SECONDS]`, `log off`, `cal gyro`.
 
-## IMU wiring (ICM-20948 breakout, I2C)
+## Sensor wiring (I2C1)
+
+### ICM-20948 breakout (IMU)
 
 | Breakout | Nucleo | MCU |
 | --- | --- | --- |
@@ -49,6 +51,19 @@ Commands typed into the console: `help`, `log on [SECONDS]`, `log off`, `cal gyr
 | AD0 | 3V3, which sets I2C address 0x69 | |
 
 Add a 2.0–4.7 kΩ pull-up from SDA and from SCL to 3V3, and twist the INT wire with a ground wire.
+
+### Adafruit BMP388 (barometer)
+
+On the same breadboard and the same SCL/SDA lines as the ICM-20948.
+
+| BMP388 board | Connects to |
+| --- | --- |
+| VIN | 3V3 (the board has its own regulator) |
+| GND | GND |
+| SCK | SCL (D15, PB8) |
+| SDI | SDA (D14, PB9) |
+| SDO, CS, INT, 3Vo | not connected; the board pulls SDO high, so the address is 0x77 (0x76 with SDO to GND) |
+
 Each build phase keeps its own as-built wiring and photos, starting with [docs/phase1-prototype.md](docs/phase1-prototype.md).
 
 The firmware scans I2C1 at boot, then samples the ICM-20948 at 562.5 Hz over 400 kHz I2C on its
@@ -56,6 +71,14 @@ data-ready interrupt and prints accel, gyro and magnetometer readings at 10 Hz p
 health line every second. The breakout's own pull-ups are too weak for 400 kHz; without the extra
 resistors, set `kFastBus = false` in `src/sensor_task.cpp` for 100 kHz and 225 Hz. An untwisted INT
 wire picks up false edges from the I2C lines; they are filtered and counted as `INT glitches`.
+
+The BMP388 runs at 50 Hz (pressure oversampling x8, temperature x1, its IIR filter off) and is read
+on every 9th IMU sample, so each measurement is picked up at most 16 ms after it completes. Pressure
+and temperature are compensated with the chip's factory calibration. Once a second the console
+prints a `-- baro` line: pressure, temperature, pressure altitude (standard atmosphere, so it moves
+with the weather), height change since boot, and the noise of the last second's samples. At rest on
+the desk the noise is about 2 Pa, or 0.2 m per sample. The firmware runs without the barometer if it
+isn't found.
 
 ## Attitude
 
@@ -68,7 +91,7 @@ heading uncertainty), plus the calibrated sensor readings and each filter's cost
 the Release build Mahony takes about 8 µs per update and the MEKF 45 µs (2.5% of the CPU).
 
 While logging, each filter sends an Attitude frame at 112.5 Hz (log protocol 4: estimate, bias,
-filter id and the MEKF's uncertainties). `decode` writes one `<log>_board_<filter>.csv` per filter,
+filter id and the MEKF's uncertainties; protocol 5 added Baro frames). `decode` writes one `<log>_board_<filter>.csv` per filter,
 in the same columns as `fusion-replay` output, so a replay of the log on the Mac can be compared
 with what the board computed.
 
@@ -141,7 +164,7 @@ uv run tools/imu.py decode logs/X.bin  # done automatically after record
 ```
 
 `record` writes `logs/log_<time>.bin` (raw frames), then `_imu.csv` (accel m/s², gyro rad/s,
-temperature), `_mag.csv` (µT) and `.json` (scale factors, gyro bias, sample rates, gaps and error
+temperature), `_mag.csv` (µT), `_baro.csv` (pressure Pa, barometer temperature °C) and `.json` (scale factors, gyro bias, sample rates, gaps and error
 counts). Values are SI but uncalibrated, in the ICM-20948 chip axes; `_imu_cal.csv` and `_mag_cal.csv`
 have the calibration and the board's gyro bias applied and are in the body frame; timestamps are µs from the data-ready
 interrupt. The frame format (COBS + CRC-16, raw counts) is in `src/log_protocol.hpp`.
@@ -172,7 +195,7 @@ and heap exhaustion print a message on the serial port, turn LD2 on and stop at 
 | `config/FreeRTOSConfig.h` | Kernel configuration (1 kHz tick, heap_4 48 KiB, priorities) |
 | `src/` | Application, console and commands, sensor task, calibration, binary log frames, RTOS hooks, C++ runtime (`new` → FreeRTOS heap) |
 | `calibration/` | Fitted accel/mag calibration (`icm20948.json`), source of `src/calibration_data.hpp` |
-| `src/drivers/` | ICM-20948 driver (AK09916 magnetometer read through its auxiliary I2C master) |
+| `src/drivers/` | ICM-20948 driver (AK09916 magnetometer read through its auxiliary I2C master), BMP388 barometer driver |
 | `tools/openocd.cfg` | Nucleo-F411RE ST-LINK config |
 | `tools/imu.py` | Host tool: monitor, record/decode logs, accel and mag calibration, live 3D view |
 | `tools/viewer/` | The live 3D attitude page served by `imu.py view` |

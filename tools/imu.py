@@ -8,7 +8,7 @@ decoding, and accelerometer / magnetometer calibration.
 
     uv run tools/imu.py monitor               text console; type commands (help, log on, ...)
     uv run tools/imu.py record [-s SECONDS]   record a binary log to logs/, then decode it
-    uv run tools/imu.py decode LOG.bin        LOG.bin -> LOG_imu.csv, LOG_mag.csv, LOG.json
+    uv run tools/imu.py decode LOG.bin        LOG.bin -> LOG_imu.csv, LOG_mag.csv, LOG_baro.csv, LOG.json
     uv run tools/imu.py cal accel             guided six-position accelerometer calibration
     uv run tools/imu.py cal mag               magnetometer ellipsoid fit (rotate the board)
     uv run tools/imu.py cal accel --log F.bin fit from an earlier recording instead
@@ -44,11 +44,13 @@ LOG_DIR = ROOT / "logs"
 
 BAUD = 921600
 GRAVITY = 9.80665
-PROTOCOL_VERSIONS = (1, 2, 3, 4)  # 2 added Attitude frames, 3 a filter id in them, 4 uncertainties
+PROTOCOL_VERSIONS = (1, 2, 3, 4, 5)  # 2 added Attitude frames, 3 a filter id in them, 4 uncertainties,
+                                     # 5 Baro frames and baro counters in Stats
 
-FT_IMU, FT_MAG, FT_ATT, FT_INFO, FT_STATS, FT_TEXT = 0x01, 0x02, 0x03, 0x10, 0x11, 0x20
+FT_IMU, FT_MAG, FT_ATT, FT_BARO, FT_INFO, FT_STATS, FT_TEXT = 0x01, 0x02, 0x03, 0x04, 0x10, 0x11, 0x20
 IMU_FMT = struct.Struct("<I3h3hh")
 MAG_FMT = struct.Struct("<I3hB")
+BARO_FMT = struct.Struct("<Iff")          # t_us, pressure Pa, temperature C
 ATT2_FMT = struct.Struct("<I4f3fBBH")      # protocol 2: Mahony only
 ATT3_FMT = struct.Struct("<I4f3fBBHB3x")   # protocol 3: + filter id
 ATT_FMT = struct.Struct("<I4f3fBBHB3x3f")  # protocol 4: + tilt, heading and z bias sigma
@@ -71,7 +73,17 @@ def unpack_attitude(p):
 def filter_name(i):
     return FILTER_NAMES.get(int(i), f"filter{int(i)}")
 INFO_FMT = struct.Struct("<BBBBffffff3f")
-STATS_FMT = struct.Struct("<7I")
+STATS_FMT = struct.Struct("<9I")   # protocol 5: + baro samples, baro errors
+STATS4_FMT = struct.Struct("<7I")  # protocols 1-4
+
+
+def unpack_stats(p):
+    """Stats frame as 9 counters; older frames get zero baro counters. None if not a Stats payload."""
+    if len(p) == STATS_FMT.size:
+        return STATS_FMT.unpack(p)
+    if len(p) == STATS4_FMT.size:
+        return STATS4_FMT.unpack(p) + (0, 0)
+    return None
 
 
 # ---------------------------------------------------------------------------------------------
@@ -105,6 +117,7 @@ class Info:
     def __init__(self, payload: bytes):
         f = INFO_FMT.unpack(payload)
         self.version, self.imu_id, self.gyro_bias_valid = f[0], f[1], bool(f[2])
+        self.baro_id = f[3]  # 0 = none, 1 = BMP388 (reserved, always 0, before protocol 5)
         self.rate_hz, self.accel_scale, self.gyro_scale, self.mag_scale, self.temp_scale, self.temp_offset = f[4:10]
         self.gyro_bias = list(f[10:13])
 
@@ -120,6 +133,7 @@ class Info:
             "temp_offset_C": self.temp_offset,
             "gyro_bias_rps": self.gyro_bias,
             "gyro_bias_valid": self.gyro_bias_valid,
+            "baro": {0: None, 1: "BMP388"}.get(self.baro_id, f"id {self.baro_id}"),
         }
 
 
@@ -262,7 +276,7 @@ def read_log(path):
     """Decodes a raw .bin recording into arrays of SI values (uncalibrated, gyro bias not removed)."""
     dec = FrameDecoder()
     # The recording starts with the "log on" reply; frames start after its delimiter.
-    imu, mag, att, stats, infos, texts = [], [], [], [], [], []
+    imu, mag, baro, att, stats, infos, texts = [], [], [], [], [], [], []
     with open(path, "rb") as f:
         data = f.read()
     for ftype, p in dec.feed(data):
@@ -270,12 +284,14 @@ def read_log(path):
             imu.append(IMU_FMT.unpack(p))
         elif ftype == FT_MAG and len(p) == MAG_FMT.size:
             mag.append(MAG_FMT.unpack(p))
+        elif ftype == FT_BARO and len(p) == BARO_FMT.size:
+            baro.append(BARO_FMT.unpack(p))
         elif ftype == FT_ATT and unpack_attitude(p) is not None:
             att.append(unpack_attitude(p))
         elif ftype == FT_INFO and len(p) == INFO_FMT.size:
             infos.append(Info(p))
-        elif ftype == FT_STATS and len(p) == STATS_FMT.size:
-            stats.append(STATS_FMT.unpack(p))
+        elif ftype == FT_STATS and unpack_stats(p) is not None:
+            stats.append(unpack_stats(p))
         elif ftype == FT_TEXT:
             texts.append(p.decode(errors="replace"))
     if not infos:
@@ -285,6 +301,7 @@ def read_log(path):
         sys.exit(f"{path}: protocol version {info.version}, this tool reads {PROTOCOL_VERSIONS}")
     imu = np.array(imu, dtype=np.int64).reshape(-1, 8)
     mag = np.array(mag, dtype=np.int64).reshape(-1, 5)
+    baro = np.array(baro, dtype=np.float64).reshape(-1, 3)
     out = {
         "info": info,
         "infos": infos,
@@ -295,7 +312,10 @@ def read_log(path):
         "t_mag": unwrap_us(mag[:, 0]),
         "mag": mag[:, 1:4] * info.mag_scale,
         "mag_overflow": (mag[:, 4] & 1).astype(bool),
-        "stats": np.array(stats, dtype=np.int64).reshape(-1, 7),
+        "t_baro": unwrap_us(baro[:, 0].astype(np.int64)),
+        "pressure": baro[:, 1],
+        "baro_temp": baro[:, 2],
+        "stats": np.array(stats, dtype=np.int64).reshape(-1, 9),
         "att": np.array(att, dtype=np.float64).reshape(-1, ATT_FIELDS),
         "texts": texts,
         "frames": dec.frames,
@@ -313,7 +333,7 @@ def unwrap_us(t):
 
 
 def summarize(log):
-    info, t, tm = log["info"], log["t_imu"], log["t_mag"]
+    info, t, tm, tb = log["info"], log["t_imu"], log["t_mag"], log["t_baro"]
     dur = (t[-1] - t[0]) * 1e-6 if len(t) > 1 else 0.0
     nominal = 1e6 / info.rate_hz
     gaps = int(np.sum(np.diff(t) > 1.5 * nominal)) if len(t) > 1 else 0
@@ -332,6 +352,9 @@ def summarize(log):
         "board_bus_errors": int(st[:, 4].sum()) if len(st) else 0,
         "board_int_glitches": int(st[:, 5].sum()) if len(st) else 0,
         "uart_dropped_bytes": int(st[-1, 6] - st[0, 6]) if len(st) > 1 else 0,
+        "baro_samples": int(len(tb)),
+        "baro_rate_hz": round((len(tb) - 1) / ((tb[-1] - tb[0]) * 1e-6), 2) if len(tb) > 1 else 0,
+        "baro_errors": int(st[:, 8].sum()) if len(st) else 0,
     }
     return s
 
@@ -344,6 +367,8 @@ def print_summary(s):
         f"bus errors {s['board_bus_errors']}, INT glitches {s['board_int_glitches']}, "
         f"dropped {s['uart_dropped_bytes']} B"
     )
+    if s["baro_samples"]:
+        print(f"  baro {s['baro_samples']} samples, {s['baro_rate_hz']} Hz, {s['baro_errors']} errors")
     if s["imu_gaps"] or s["bad_frames"] or s["uart_dropped_bytes"]:
         print("  warning: the log has gaps or lost frames")
     if s["mag_rate_hz"] > 110:
@@ -438,6 +463,12 @@ def decode(path, quiet=False, cal_path=None, out_dir=None):
         "board_text": log["texts"],
     }
     outputs = [f"{stem.name}_imu.csv", f"{stem.name}_mag.csv"]
+    if len(log["t_baro"]):
+        with open(f"{stem}_baro.csv", "w") as f:
+            f.write("t_us,pressure_pa,temp_c\n")
+            for t, pr, tc in zip(log["t_baro"], log["pressure"], log["baro_temp"]):
+                f.write(f"{t - t0},{pr:.3f},{tc:.3f}\n")
+        outputs.append(f"{stem.name}_baro.csv")
     if len(log["att"]):
         outputs += write_attitude(log["att"], stem, t0)
     if cal_path.exists():
@@ -1009,8 +1040,8 @@ class LiveFeed:
                     "sigma": ({"tilt": float(np.degrees(v[12])), "heading": float(np.degrees(v[13])),
                                "bias_z": float(np.degrees(v[14]))} if v[12] > 0 else None),
                 }
-        elif ftype == FT_STATS and len(p) == STATS_FMT.size:
-            self.dropped = STATS_FMT.unpack(p)[6]
+        elif ftype == FT_STATS and unpack_stats(p) is not None:
+            self.dropped = unpack_stats(p)[6]
 
     def _metrics(self, fl, rest_s, a_mean):
         out = {"tilt_deg": None, "noise_deg": None, "drift_deg_per_min": None}

@@ -18,12 +18,14 @@
 
 namespace logproto {
 
-inline constexpr uint8_t kProtocolVersion = 4;  // 3: filter id in Attitude frames; 4: uncertainties
+inline constexpr uint8_t kProtocolVersion = 5;  // 3: filter id in Attitude frames; 4: uncertainties;
+                                                // 5: Baro frames, baro counters in Stats
 
 enum class FrameType : uint8_t {
     Imu = 0x01,    // every accel/gyro sample
     Mag = 0x02,    // every new magnetometer sample
     Attitude = 0x03,  // the on-board filter's estimate, every kAttitudeLogDivider-th IMU sample
+    Baro = 0x04,   // every new barometer measurement (50 Hz)
     Info = 0x10,   // at log start and once a second: scales, rate, current gyro bias
     Stats = 0x11,  // once a second: counters
     Text = 0x20,   // console text while logging (UTF-8, no terminator)
@@ -58,6 +60,12 @@ struct AttitudePayload {
     float gyro_bias_sigma_z;
 };
 
+struct BaroPayload {
+    uint32_t t_us;        // time of the read; the measurement is up to one poll period (16 ms) older
+    float pressure_pa;    // compensated with the chip's factory calibration
+    float temp_c;         // the barometer's own temperature
+};
+
 // Attitude filters, as numbered in Attitude frames (tools/imu.py FILTER_NAMES matches).
 enum class FilterId : uint8_t {
     Mahony = 0,
@@ -68,7 +76,7 @@ struct InfoPayload {
     uint8_t version;    // kProtocolVersion
     uint8_t imu_id;     // 1 = ICM-20948
     uint8_t gyro_bias_valid;  // 1 once the gyro bias has been measured at rest
-    uint8_t reserved;
+    uint8_t baro_id;    // 0 = none, 1 = BMP388 (protocol 5; reserved before)
     float imu_rate_hz;
     float accel_scale;  // m/s^2 per count
     float gyro_scale;   // rad/s per count
@@ -86,10 +94,14 @@ struct StatsPayload {
     uint32_t bus_errors;
     uint32_t int_glitches;
     uint32_t uart_dropped;    // bytes dropped since boot because the transmit buffer was full
+    uint32_t baro_samples;    // protocol 5
+    uint32_t baro_errors;     // failed barometer reads
 };
 #pragma pack(pop)
 
 inline constexpr uint8_t kImuIdIcm20948 = 1;
+inline constexpr uint8_t kBaroIdNone = 0;
+inline constexpr uint8_t kBaroIdBmp388 = 1;
 inline constexpr uint8_t kMagFlagOverflow = 1U << 0;
 inline constexpr uint8_t kAttFlagInitialized = 1U << 0;
 inline constexpr uint8_t kAttFlagHeading = 1U << 1;
@@ -105,7 +117,8 @@ static_assert(sizeof(MagPayload) == 11);
 static_assert(sizeof(InfoPayload) == 40);
 static_assert(sizeof(AttitudePayload) == 52);
 static_assert(sizeof(AttitudePayload) <= kMaxPayload);
-static_assert(sizeof(StatsPayload) == 28);
+static_assert(sizeof(StatsPayload) == 36);
+static_assert(sizeof(BaroPayload) == 12);
 static_assert(sizeof(InfoPayload) <= kMaxPayload);
 
 inline uint16_t crc16(const uint8_t* data, std::size_t len, uint16_t crc = 0xFFFF) {

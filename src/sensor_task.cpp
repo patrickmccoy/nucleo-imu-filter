@@ -7,6 +7,7 @@
 #include "calibration.hpp"
 #include "calibration_data.hpp"
 #include "console.hpp"
+#include "drivers/bmp388.hpp"
 #include "drivers/icm20948.hpp"
 #include "fusion/attitude/mahony.hpp"
 #include "fusion/attitude/mekf.hpp"
@@ -17,6 +18,7 @@
 namespace {
 
 TaskHandle_t g_task = nullptr;
+bool g_baro_ok = false;  // BMP388 found and configured
 volatile uint32_t g_edge_us = 0;      // written by the ISR, read by the task
 volatile uint32_t g_int_glitches = 0;  // edges rejected by the ISR
 uint32_t g_min_edge_spacing_us = 0;    // set before the interrupt is enabled
@@ -57,6 +59,24 @@ constexpr uint32_t kMaxConsecutiveErrors = 10;
 constexpr float kGyroBiasWindowS = 2.0f;
 constexpr uint32_t kGyroBiasMaxTries = 5;   // windows before giving up (10 s)
 constexpr float kMagRateWarnHz = 110.0f;    // the AK09916 runs at 100 Hz; more means duplicates
+// The BMP388 measures at 50 Hz; polling every 9th IMU sample (62.5 Hz at 562.5 Hz) sees each
+// measurement once, at most 16 ms late. A poll costs about 0.25 ms of bus time.
+constexpr uint32_t kBaroPollDivider = 9;
+constexpr uint32_t kBaroMaxConsecutiveErrors = 10;
+
+// Pressure altitude in the standard atmosphere (sea level 101325 Pa, 15 C): good for height
+// differences; the absolute value moves with the weather.
+float pressure_altitude_m(float p_pa) { return 44330.77f * (1.0f - std::pow(p_pa / 101325.0f, 0.190263f)); }
+
+struct BaroStats {
+    uint32_t samples = 0;
+    uint32_t errors = 0;
+    double alt_sum = 0;   // relative to alt_ref, to keep the squares small
+    double alt_sq = 0;
+    float alt_ref = 0;
+    float last_p = 0;
+    float last_t = 0;
+};
 
 struct Stats {
     uint32_t samples = 0;
@@ -201,6 +221,7 @@ void send_info(const drivers::Icm20948& imu, const GyroBias& gb) {
     logproto::InfoPayload p{};
     p.version = logproto::kProtocolVersion;
     p.imu_id = logproto::kImuIdIcm20948;
+    p.baro_id = g_baro_ok ? logproto::kBaroIdBmp388 : logproto::kBaroIdNone;
     p.gyro_bias_valid = gb.valid ? 1 : 0;
     p.imu_rate_hz = imu.output_rate_hz();
     p.accel_scale = imu.accel_scale();
@@ -266,6 +287,21 @@ void sensor_task(void*) {
                        ? "not fitted" : "fitted",
                    cal::kMag.field_uT > 0.0f ? "fitted" : "not fitted");
 
+    drivers::Bmp388 baro;
+    const auto baro_err = baro.init();
+    g_baro_ok = baro_err == drivers::Bmp388::Error::None;
+    if (g_baro_ok) {
+        console::print("BMP388 ready at 0x%02X: %.0f Hz, pressure x8, temperature x1, IIR off\n", baro.address(),
+                       d(drivers::Bmp388::kRateHz));
+    } else {
+        console::print("BMP388: %s (I2C: %s); running without a barometer\n", drivers::Bmp388::to_string(baro_err),
+                       bsp::i2c::to_string(baro.last_bus_status()));
+    }
+    uint32_t baro_consecutive_errors = 0;
+    BaroStats bst;
+    bool have_alt_ref = false;
+    float alt_ref = 0.0f;  // pressure altitude over the first second, for "from boot"
+
     g_min_edge_spacing_us = static_cast<uint32_t>(0.5e6f / imu.output_rate_hz());
     bsp::imu_int::init(on_data_ready);
     bsp::imu_int::enable(true);
@@ -326,6 +362,36 @@ void sensor_task(void*) {
         }
         last_t_us = t_us;
         have_last = true;
+
+        if (g_baro_ok && st.samples % kBaroPollDivider == 0) {
+            drivers::Bmp388::Sample b{};
+            if (baro.read(t_us, b)) {
+                baro_consecutive_errors = 0;
+                const float alt = pressure_altitude_m(b.pressure_pa);
+                if (bst.samples == 0) {
+                    bst.alt_ref = alt;
+                }
+                const double da = static_cast<double>(alt - bst.alt_ref);
+                bst.alt_sum += da;
+                bst.alt_sq += da * da;
+                bst.last_p = b.pressure_pa;
+                bst.last_t = b.temp_c;
+                ++bst.samples;
+                if (telemetry::logging()) {
+                    const logproto::BaroPayload bp{b.t_us, b.pressure_pa, b.temp_c};
+                    (void)telemetry::send(logproto::FrameType::Baro, &bp, sizeof bp);
+                }
+            } else if (baro.error() != drivers::Bmp388::Error::None) {
+                ++bst.errors;
+                if (++baro_consecutive_errors >= kBaroMaxConsecutiveErrors) {
+                    console::print("BMP388: %lu read errors in a row (%s); re-initialising\n",
+                                   static_cast<unsigned long>(baro_consecutive_errors),
+                                   bsp::i2c::to_string(baro.last_bus_status()));
+                    g_baro_ok = baro.init() == drivers::Bmp388::Error::None;
+                    baro_consecutive_errors = 0;
+                }
+            }
+        }
 
         if (s.mag_new) {
             if (s.mag_overflow) {
@@ -398,6 +464,8 @@ void sensor_task(void*) {
                 p.bus_errors = st.bus_errors;
                 p.int_glitches = glitches;
                 p.uart_dropped = bsp::uart::dropped_bytes();
+                p.baro_samples = bst.samples;
+                p.baro_errors = bst.errors;
                 (void)telemetry::send(logproto::FrameType::Stats, &p, sizeof p);
                 send_info(imu, gyro_bias);
             } else {
@@ -417,7 +485,23 @@ void sensor_task(void*) {
                                static_cast<unsigned long>(bsp::cycles::to_us(st.read_cycles_max)),
                                static_cast<unsigned long>(st.dt_min_us == UINT32_MAX ? 0 : st.dt_min_us),
                                static_cast<unsigned long>(st.dt_max_us));
+                if (g_baro_ok && bst.samples > 0) {
+                    const double n = bst.samples;
+                    const double mean = bst.alt_sum / n;
+                    const double var = bst.alt_sq / n - mean * mean;
+                    const float alt = bst.alt_ref + static_cast<float>(mean);
+                    if (!have_alt_ref) {
+                        alt_ref = alt;
+                        have_alt_ref = true;
+                    }
+                    console::print("-- baro %.2f Pa %.2f C | pressure altitude %.2f m, %+.2f m from boot, "
+                                   "noise %.3f m | %.1f Hz | errors %lu\n",
+                                   d(bst.last_p), d(bst.last_t), d(alt), d(alt - alt_ref),
+                                   var > 0 ? std::sqrt(var) : 0.0, static_cast<double>(n) / static_cast<double>(secs),
+                                   static_cast<unsigned long>(bst.errors));
+                }
             }
+            bst = BaroStats{};
             st = Stats{};
             fst_mahony = FilterStats{};
             fst_mekf = FilterStats{};
