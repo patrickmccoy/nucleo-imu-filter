@@ -447,11 +447,12 @@ def write_altitude(alt, stem, t0):
     name = f"{stem.name}_board_alt.csv"
     t = unwrap_us(alt[:, 0].astype(np.int64))
     with open(stem.parent / name, "w") as f:
-        f.write("t_us,height_m,vz_mps,accel_bias_mps2,baro_height_m,height_sigma_m,vz_sigma_mps,flags,update_us\n")
+        f.write("t_us,height_m,vz_mps,accel_bias_mps2,baro_height_m,height_sigma_m,vz_sigma_mps,flags,update_us,"
+                "at_rest\n")
         for i in range(len(alt)):
             a = alt[i]
             f.write(f"{t[i] - t0},{a[1]:.4f},{a[2]:.4f},{a[3]:.5f},{a[4]:.4f},{a[5]:.4f},{a[6]:.4f},"
-                    f"{int(a[7])},{a[9] / 100:.2f}\n")
+                    f"{int(a[7])},{a[9] / 100:.2f},{(int(a[7]) >> 1) & 1}\n")
     return name
 
 
@@ -1069,6 +1070,7 @@ class LiveFeed:
                 self.alt_hist.append((v[0] * 1e-6, v[1], v[2]))
                 self.altitude = {"height": v[1], "vz": v[2], "accel_bias": v[3], "baro_height": v[4],
                                  "sigma_height": v[5], "sigma_vz": v[6], "initialized": bool(v[7] & 1),
+                                 "at_rest": bool(v[7] & 2),
                                  "update_us": v[9] / 100}
         elif ftype == FT_STATS and unpack_stats(p) is not None:
             self.dropped = unpack_stats(p)[6]

@@ -226,8 +226,10 @@ void print_altitude(const fusion::AltitudeState& a) {
         console::print("alt waiting for the barometer\n");
         return;
     }
-    console::print("alt height %+7.3f m  vz %+6.3f m/s | sigma %.3f m %.3f m/s | accel bias %+.4f m/s2\n",
-                   d(a.height_m), d(a.vz_mps), d(a.height_sigma_m), d(a.vz_sigma_mps), d(a.accel_bias_mps2));
+    console::print("alt height %+7.3f m  vz %+6.3f m/s | sigma %.3f m %.3f m/s | accel bias %+.4f m/s2 | "
+                   "reference %+.2f m | %s\n",
+                   d(a.height_m), d(a.vz_mps), d(a.height_sigma_m), d(a.vz_sigma_mps), d(a.accel_bias_mps2),
+                   d(a.baro_error_m), a.at_rest ? "at rest" : "moving");
 }
 
 void send_altitude(const fusion::AltitudeState& a, fusion::Status status, uint32_t cycles) {
@@ -239,7 +241,8 @@ void send_altitude(const fusion::AltitudeState& a, fusion::Status status, uint32
     p.baro_height_m = a.baro_height_m;
     p.height_sigma_m = a.height_sigma_m;
     p.vz_sigma_mps = a.vz_sigma_mps;
-    p.flags = a.initialized ? logproto::kAltFlagInitialized : 0;
+    p.flags = static_cast<uint8_t>((a.initialized ? logproto::kAltFlagInitialized : 0) |
+                                   (a.at_rest ? logproto::kAltFlagAtRest : 0));
     p.status = static_cast<uint8_t>(status);
     p.update_cycles = static_cast<uint16_t>(cycles > 0xFFFF ? 0xFFFF : cycles);
     (void)telemetry::send(logproto::FrameType::Altitude, &p, sizeof p);

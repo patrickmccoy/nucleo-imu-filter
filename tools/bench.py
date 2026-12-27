@@ -62,8 +62,10 @@ ALT_HOLDS = {
 ALT_VARIANTS = [
     {"key": "baro", "name": "Barometer readings", "baro_avg_s": 0},
     {"key": "baro_1s", "name": "Barometer, 1 s average", "baro_avg_s": 1.0, "color": "#257de0"},
-    {"key": "vkf", "name": "Vertical KF", "filter": "mekf", "args": [], "color": "#f47230"},
-    {"key": "vkf_wander", "name": "Vertical KF with wander state", "filter": "mekf", "args": ["--baro-wander", "0.4"]},
+    {"key": "vkf", "name": "Vertical KF (rest-aware)", "filter": "mekf", "args": [], "color": "#f47230"},
+    {"key": "vkf_norest", "name": "Vertical KF, no rest detection", "filter": "mekf", "args": ["--no-rest"]},
+    {"key": "vkf_wander", "name": "Vertical KF with wander state, no rest detection", "filter": "mekf",
+     "args": ["--no-rest", "--baro-wander", "0.4"]},
     {"key": "vkf_mahony", "name": "Vertical KF on Mahony", "filter": "mahony", "args": []},
 ]
 

@@ -76,7 +76,7 @@ The BMP388 runs at 50 Hz (pressure oversampling x8, temperature x1, its IIR filt
 on every 9th IMU sample, so each measurement is picked up at most 16 ms after it completes. Pressure
 and temperature are compensated with the chip's factory calibration. Once a second the console
 prints a `-- baro` line: pressure, temperature, pressure altitude (standard atmosphere, so it moves
-with the weather), height change since boot, and the noise of the last second's samples. At rest on
+with the weather), and the noise of the last second's samples. At rest on
 the desk the noise is about 2 Pa, or 0.2 m per sample. The firmware runs without the barometer if it
 isn't found.
 
@@ -101,10 +101,14 @@ The vertical Kalman filter (`fusion::VerticalKf`) runs on every IMU sample after
 MEKF's attitude, and takes each barometer reading after the attitude step of the sample it came
 with (the order `fusion-replay --alt` uses). It estimates height from where it started (its
 reference pressure, the first half second after boot), vertical speed and the vertical
-accelerometer bias. The console prints an `alt` line at 10 Hz (height, vertical speed, their 1σ,
-the bias) and its cost once a second: about 5 µs per IMU sample and 8 µs per barometer reading in
-the Release build (0.3% of the CPU). While logging, it sends an Altitude frame with each pair of
-Attitude frames (112.5 Hz, log protocol 6); `decode` writes them to `<log>_board_alt.csv`. Board
+accelerometer bias. It detects rest (gyro and accelerometer quiet for 0.3 s): at rest it holds
+the height and reads pressure changes as the reference moving (weather), so the height does not
+follow the weather overnight; while moving, pressure changes are height. The console prints an
+`alt` line at 10 Hz (height, vertical speed, their 1σ, the bias, how far the reference has moved,
+at rest or moving) and its cost once a second: about 8 µs per IMU sample and 12 µs per barometer
+reading in the Release build (0.5% of the CPU). While logging, it sends an Altitude frame with
+each pair of Attitude frames (112.5 Hz, log protocol 6; flag bit 1 is at rest); `decode` writes
+them to `<log>_board_alt.csv`. Board
 and replay agree to 0.01 m once the replay's filter has settled (the replay starts cold at the
 start of the log; the board's filter has run since boot). How well it works, against measured
 heights: [docs/altitude-results.md](docs/altitude-results.md).
@@ -134,8 +138,8 @@ For documentation photos:
 - **Screenshot** saves a PNG of the view with the readouts and the attitude indicator.
 
 The **height panel** (bottom left, once the barometer is running) shows the vertical filter's
-height and vertical speed, their 1σ, the bias, the raw barometer height and the last 30 s as a
-strip chart. **Zero** there makes the current height the zero, for photos at a known height.
+height and vertical speed, whether it is at rest (height held), their 1σ, the bias, the raw
+barometer height, how far the reference pressure has moved and the last 30 s as a strip chart. **Zero** there makes the current height the zero, for photos at a known height.
 
 The **filter metrics** under the angles are live versions of the benchmark scores below, with one
 column per filter the board runs: the tilt error against gravity from the accelerometer (while

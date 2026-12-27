@@ -76,7 +76,7 @@ struct AltitudePayload {
     float baro_height_m;     // the last barometer reading as height, before fusion
     float height_sigma_m;
     float vz_sigma_mps;
-    uint8_t flags;           // bit 0: initialized
+    uint8_t flags;           // bit 0: initialized, bit 1: at rest
     uint8_t status;          // fusion::Status of the last IMU update
     uint16_t update_cycles;  // CPU cycles of that update, saturated at 65535
 };
@@ -121,6 +121,7 @@ inline constexpr uint8_t kMagFlagOverflow = 1U << 0;
 inline constexpr uint8_t kAttFlagInitialized = 1U << 0;
 inline constexpr uint8_t kAttFlagHeading = 1U << 1;
 inline constexpr uint8_t kAltFlagInitialized = 1U << 0;
+inline constexpr uint8_t kAltFlagAtRest = 1U << 1;  // rest detected: height held, pressure changes to the reference
 inline constexpr uint32_t kAttitudeLogDivider = 5;  // 112.5 Hz at 562.5 Hz
 
 // Largest payload: Text frames are cut to this length.
