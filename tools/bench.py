@@ -3,15 +3,17 @@
 # requires-python = ">=3.9"
 # dependencies = ["pyserial>=3.5", "numpy>=1.24", "matplotlib>=3.7"]
 # ///
-"""Attitude filter benchmark: replays the reference logs in data/reference through each filter
-variant with fusion-replay (built from third_party/imu-fusion for the Mac), scores the results and
-writes them into docs/filter-results.md (between the bench markers), docs/filter-results.json and
-the plots in docs/img/.
+"""Filter benchmark: replays the reference logs in data/reference through each filter variant with
+fusion-replay (built from third_party/imu-fusion for the Mac), scores the results and writes them
+into the docs between the bench markers, with JSON and plots in docs/img/:
+  attitude: docs/filter-results.md and .json (ref_still, ref_axes, ref_yaw90, ref_freeform)
+  altitude: docs/altitude-results.md and .json (ref_baro_still, ref_lift, ref_stairs)
 
     uv run tools/bench.py                 build fusion-replay if needed, run, update the docs
     uv run tools/bench.py --no-docs       print the tables only
 
-To add a filter, add a row to VARIANTS once fusion-replay accepts it with --filter.
+To add a filter, add a row to VARIANTS (attitude) or ALT_VARIANTS (altitude) once fusion-replay
+accepts it.
 """
 
 import argparse
@@ -33,6 +35,8 @@ FUSION_SRC = DEFAULT_FUSION_SRC  # --fusion-src replaces it
 DOC = ROOT / "docs" / "filter-results.md"
 DOC_JSON = ROOT / "docs" / "filter-results.json"
 IMG = ROOT / "docs" / "img"
+ALT_DOC = ROOT / "docs" / "altitude-results.md"
+ALT_JSON = ROOT / "docs" / "altitude-results.json"
 BEGIN, END = "<!-- bench:begin -->", "<!-- bench:end -->"
 
 LOGS = ["ref_still", "ref_axes", "ref_yaw90", "ref_freeform"]
@@ -44,6 +48,23 @@ VARIANTS = [
     {"key": "mahony_nomag", "name": "Mahony, no magnetometer", "filter": "mahony", "args": ["--no-mag"],
      "color": "#f47230"},
     {"key": "mekf", "name": "MEKF", "filter": "mekf", "args": [], "color": "#00b894"},
+]
+
+# Altitude logs and their truth (data/reference/README.md). Holds: (start s, end s) windows where
+# the board rests at one level, read off the recordings; consecutive holds differ by the truth.
+ALT_LOGS = ["ref_baro_still", "ref_lift", "ref_stairs"]
+ALT_HOLDS = {
+    "ref_lift": ([(2, 10), (15, 24), (29, 38), (42, 52), (57, 65), (70, 79), (85, 102)], 0.9144),
+    "ref_stairs": ([(2, 10), (23, 38), (55, 62), (76, 86), (102, 122)], 2.559),
+}
+# Barometer-only references are computed here; the others are fusion-replay --alt runs on the
+# named attitude filter. color: slot 1 blue and slot 2 orange are the two plotted.
+ALT_VARIANTS = [
+    {"key": "baro", "name": "Barometer readings", "baro_avg_s": 0},
+    {"key": "baro_1s", "name": "Barometer, 1 s average", "baro_avg_s": 1.0, "color": "#257de0"},
+    {"key": "vkf", "name": "Vertical KF", "filter": "mekf", "args": [], "color": "#f47230"},
+    {"key": "vkf_wander", "name": "Vertical KF with wander state", "filter": "mekf", "args": ["--baro-wander", "0.4"]},
+    {"key": "vkf_mahony", "name": "Vertical KF on Mahony", "filter": "mahony", "args": []},
 ]
 
 G = 9.80665
@@ -205,6 +226,172 @@ def score(log, est):
 
 
 # ---------------------------------------------------------------------------------------------
+# Altitude
+
+
+def baro_height(log):
+    """Barometer height above its first 0.5 s, hypsometric at the barometer's temperature."""
+    b = np.loadtxt(BUILD / f"{log}_baro.csv", delimiter=",", skiprows=1)
+    t = b[:, 0] * 1e-6
+    return t, 287.05 * (b[:, 2] + 273.15) / G * np.log(b[:25, 1].mean() / b[:, 1])
+
+
+def alt_series(replay, v, log, mag_norm):
+    """(t, height, vz or None, host ns per IMU update or None) for one altitude variant."""
+    if "baro_avg_s" in v:
+        t, h = baro_height(log)
+        n = max(1, round(v["baro_avg_s"] * 49))
+        hc = np.convolve(h, np.ones(n) / n)[: len(h)]  # causal: only past readings
+        return t[n - 1:], hc[n - 1:], None, None
+    out = BUILD / f"{log}_{v['key']}_alt.csv"
+    cmd = [str(replay), "--filter", v["filter"], "--mag-norm", f"{mag_norm:g}", "--alt", *v["args"],
+           "--out", str(BUILD / f"{log}_{v['key']}_att.csv"), "--alt-out", str(out), str(BUILD / log)]
+    r = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    m = re.search(r"altitude host time per IMU update: (\d+) ns", r.stdout)
+    d = np.loadtxt(out, delimiter=",", skiprows=1, usecols=range(8))
+    return d[:, 0] * 1e-6, d[:, 1], d[:, 2], (int(m.group(1)) if m else None)
+
+
+def crossings(t, h, holds):
+    """Time each move between holds crosses halfway between the two hold levels."""
+    lv = [h[(t >= a) & (t <= b)].mean() for a, b in holds]
+    out = []
+    for i in range(len(holds) - 1):
+        m = (t > holds[i][1]) & (t < holds[i + 1][0])
+        mid = (lv[i] + lv[i + 1]) / 2
+        hh = h[m]
+        out.append(t[m][np.argmax(hh > mid) if lv[i + 1] > lv[i] else np.argmax(hh < mid)])
+    return np.array(out)
+
+
+def alt_score(log, t, h, vz, smoothed=True):
+    res = {"_t": t, "_h": h}
+    if log == "ref_baro_still":
+        m = t > 10.0
+        n = 49
+        sec = h[m][: len(h[m]) // n * n].reshape(-1, n).mean(axis=1)
+        res["still"] = {"std_m": float(h[m].std()), "range_1s_m": float(np.ptp(sec)),
+                        "vz_rms_mps": float(np.sqrt(np.mean(vz[(t > 10.0)] ** 2))) if vz is not None else None}
+        return res
+    holds, truth = ALT_HOLDS[log]
+    lv = np.array([h[(t >= a) & (t <= b)].mean() for a, b in holds])
+    steps = np.abs(np.diff(lv))
+    res["steps_m"] = [float(x) for x in steps]
+    res["step_mean_m"] = float(steps.mean())
+    res["step_rms_err_m"] = float(np.sqrt(np.mean((steps - truth) ** 2)))
+    res["hold_std_m"] = float(np.mean([h[(t >= a) & (t <= b)].std() for a, b in holds]))
+    # Lag: against the barometer through a centred (zero-lag) 1 s average.
+    tb, hb = baro_height(log)
+    ref = np.convolve(hb, np.ones(49) / 49, mode="same")
+    # Unsmoothed readings cross the midpoint on noise before the move: no lag for those.
+    res["lag_ms"] = float(1e3 * np.mean(crossings(t, h, holds) - crossings(tb, ref, holds))) if smoothed else None
+    if vz is not None:
+        res["peak_vz_mps"] = [float(np.abs(vz[(t > holds[i][1]) & (t < holds[i + 1][0])]).max())
+                              for i in range(len(holds) - 1)]
+    return res
+
+
+def alt_tables(results, cost):
+    L = []
+    lift, stairs = ALT_HOLDS["ref_lift"][1], ALT_HOLDS["ref_stairs"][1]
+    L.append(f"**Height changes** between holds, against the measured truth (`ref_lift`: {lift:.3f} m, "
+             f"`ref_stairs`: {stairs:.3f} m): mean of the measured steps, RMS error of the steps, and "
+             "the noise within holds\n")
+    L.append("| Estimate | `ref_lift` steps | RMS error | Hold noise | `ref_stairs` steps | RMS error | Hold noise |")
+    L.append("| --- | --- | --- | --- | --- | --- | --- |")
+    for v in ALT_VARIANTS:
+        a, b = results[v["key"]]["ref_lift"], results[v["key"]]["ref_stairs"]
+        L.append(f"| {v['name']} | {f(a['step_mean_m'], 3)} m | {f(a['step_rms_err_m'], 3)} m | {f(a['hold_std_m'], 3)} m "
+                 f"| {f(b['step_mean_m'], 3)} m | {f(b['step_rms_err_m'], 3)} m | {f(b['hold_std_m'], 3)} m |")
+    L.append("\n**Response**: lag through each move against a zero-lag (centred) barometer average, "
+             "and the vertical speed the filters report. Negative lag means ahead of the barometer, "
+             "whose readings arrive up to ~36 ms late\n")
+    L.append("| Estimate | Lag, `ref_lift` | Lag, `ref_stairs` | Peak vertical speed per move, `ref_stairs` | Mac time per IMU update (vertical filter) |")
+    L.append("| --- | --- | --- | --- | --- |")
+    for v in ALT_VARIANTS:
+        a, b = results[v["key"]]["ref_lift"], results[v["key"]]["ref_stairs"]
+        pv = " / ".join(f"{x:.2f}" for x in b["peak_vz_mps"]) + " m/s" if "peak_vz_mps" in b else "–"
+        c = f"{cost[v['key']]} ns" if cost.get(v["key"]) else "–"
+        lag = [f"{f(x['lag_ms'], 0, True)} ms" if x["lag_ms"] is not None else "–" for x in (a, b)]
+        L.append(f"| {v['name']} | {lag[0]} | {lag[1]} | {pv} | {c} |")
+    L.append("\n**At rest, untouched** (`ref_baro_still`, 5 minutes after the first 10 s): spread of the "
+             "height, range of its 1 s averages, and vertical speed noise\n")
+    L.append("| Estimate | Height std | Range of 1 s averages | Vertical speed RMS |")
+    L.append("| --- | --- | --- | --- |")
+    for v in ALT_VARIANTS:
+        s = results[v["key"]]["ref_baro_still"]["still"]
+        vz = f"{f(s['vz_rms_mps'], 3)} m/s" if s["vz_rms_mps"] is not None else "–"
+        L.append(f"| {v['name']} | {f(s['std_m'], 3)} m | {f(s['range_1s_m'], 2)} m | {vz} |")
+    return "\n".join(L)
+
+
+def alt_plots(results):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    for log, title in [("ref_lift", "ref_lift: floor to a 0.914 m countertop, three times"),
+                       ("ref_stairs", "ref_stairs: 13 risers (2.559 m), up and down twice")]:
+        holds, truth = ALT_HOLDS[log]
+        fig, ax = plt.subplots(figsize=(8, 3.6))
+        raw = results["baro"][log]
+        base = raw["_h"][(raw["_t"] >= holds[0][0]) & (raw["_t"] <= holds[0][1])].mean()
+        ax.plot(raw["_t"], raw["_h"] - base, color="#c9c9c9", lw=0.6, label="Barometer readings")
+        for v in ALT_VARIANTS:
+            if "color" not in v:
+                continue
+            r = results[v["key"]][log]
+            b0 = r["_h"][(r["_t"] >= holds[0][0]) & (r["_t"] <= holds[0][1])].mean()
+            ax.plot(r["_t"], r["_h"] - b0, color=v["color"], lw=1.6, label=v["name"])
+        for y in (0.0, truth):
+            ax.axhline(y, color="#666666", lw=0.8, ls="--")
+        ax.text(ax.get_xlim()[1], truth, f" truth {truth:.3f} m", va="center", ha="left", color="#666666", fontsize=9)
+        ax.set_xlabel("time (s)")
+        ax.set_ylabel("height from the first hold (m)")
+        ax.set_title(title, loc="left", fontsize=11, color="#191919")
+        ax.legend(loc="upper right", ncol=3, fontsize=9)
+        fig.tight_layout()
+        fig.savefig(IMG / f"bench_{log}.png", dpi=150)
+        plt.close(fig)
+
+
+def run_altitude(replay, imu, cal_path, mag_norm, write_docs):
+    for lg in ALT_LOGS:
+        imu.decode(REF / f"{lg}.bin", quiet=True, cal_path=cal_path, out_dir=BUILD)
+    results, cost = {}, {}
+    for v in ALT_VARIANTS:
+        results[v["key"]], times = {}, []
+        for lg in ALT_LOGS:
+            t, h, vz, ns = alt_series(replay, v, lg, mag_norm)
+            results[v["key"]][lg] = alt_score(lg, t, h, vz, smoothed=v.get("baro_avg_s", 1) != 0)
+            if ns is not None:
+                times.append(ns)
+        cost[v["key"]] = int(np.mean(times)) if times else None
+    md = alt_tables(results, cost)
+    print(md)
+    if not write_docs:
+        return
+    alt_plots(results)
+    stamp = (f"_Generated by `uv run tools/bench.py` on {dt.date.today().isoformat()} with imu-fusion "
+             f"`{fusion_version()}`. Do not edit between the markers._\n\n")
+    write_block(ALT_DOC, f"{BEGIN}\n{stamp}{md}\n\n![ref_lift height](img/bench_ref_lift.png)\n\n"
+                         f"![ref_stairs height](img/bench_ref_stairs.png)\n{END}")
+    clean = {k: {lg: {m: val for m, val in r.items() if not m.startswith("_")} for lg, r in rv.items()}
+             for k, rv in results.items()}
+    ALT_JSON.write_text(json.dumps({"generated": dt.date.today().isoformat(), "imu_fusion": fusion_version(),
+                                    "variants": [{k: v[k] for k in v if k != "color"} for v in ALT_VARIANTS],
+                                    "host_ns_per_update": cost, "results": clean}, indent=2) + "\n")
+    print(f"\nupdated {ALT_DOC.relative_to(ROOT)}, {ALT_JSON.relative_to(ROOT)} and docs/img/")
+
+
+def write_block(doc, block):
+    text = doc.read_text()
+    if BEGIN not in text or END not in text:
+        sys.exit(f"{doc}: bench markers missing")
+    doc.write_text(text[: text.index(BEGIN)] + block + text[text.index(END) + len(END):])
+
+
+# ---------------------------------------------------------------------------------------------
 # Output
 
 
@@ -305,6 +492,7 @@ def plots(results):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--no-docs", action="store_true", help="print the tables; don't touch docs/")
+    ap.add_argument("--only", choices=["attitude", "altitude"], help="run one benchmark only")
     ap.add_argument("--replay", help="use this fusion-replay instead of building one")
     ap.add_argument("--fusion-src", help="build fusion-replay from this imu-fusion checkout instead of the "
                     "submodule (to try library changes before they are committed)")
@@ -318,6 +506,11 @@ def main():
     imu = load_imu_tool()
     cal_path = REF / "calibration.json"
     mag_norm = json.loads(cal_path.read_text())["mag"]["field_uT"]
+    if args.only != "attitude":
+        run_altitude(replay, imu, cal_path, mag_norm, not args.no_docs)
+        if args.only == "altitude":
+            return
+        print()
     for lg in LOGS:
         imu.decode(REF / f"{lg}.bin", quiet=True, cal_path=cal_path, out_dir=BUILD)
 
@@ -341,10 +534,7 @@ def main():
              f"`{fusion_version()}`. Do not edit between the markers._\n\n")
     block = (f"{BEGIN}\n{stamp}{md}\n\n![ref_yaw90 yaw](img/bench_yaw90.png)\n\n"
              f"![ref_freeform yaw](img/bench_yaw_freeform.png)\n{END}")
-    text = DOC.read_text()
-    if BEGIN not in text or END not in text:
-        sys.exit(f"{DOC}: bench markers missing")
-    DOC.write_text(text[: text.index(BEGIN)] + block + text[text.index(END) + len(END):])
+    write_block(DOC, block)
     clean = {k: {lg: {m: val for m, val in r.items() if not m.startswith("_")} for lg, r in rv.items()}
              for k, rv in results.items()}
     DOC_JSON.write_text(json.dumps({"generated": dt.date.today().isoformat(), "imu_fusion": fusion_version(),

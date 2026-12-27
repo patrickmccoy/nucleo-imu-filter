@@ -133,8 +133,10 @@ uv run tools/bench.py
 ```
 
 replays the reference logs in `data/reference/` through every filter variant on the Mac and
-writes the scores and plots into [`docs/filter-results.md`](docs/filter-results.md). Rerun it
-after changing a filter or its gains, and commit the updated results with the change. To try a
+writes the scores and plots into [`docs/filter-results.md`](docs/filter-results.md) (attitude)
+and [`docs/altitude-results.md`](docs/altitude-results.md) (height from the barometer and the
+vertical filter, against measured heights); `--only attitude` or `--only altitude` runs one. Rerun
+it after changing a filter or its gains, and commit the updated results with the change. To try a
 library change before it is committed, `uv run tools/bench.py --fusion-src ~/code/imu-fusion`.
 
 ## Calibration and logging
@@ -199,7 +201,7 @@ and heap exhaustion print a message on the serial port, turn LD2 on and stop at 
 | `tools/openocd.cfg` | Nucleo-F411RE ST-LINK config |
 | `tools/imu.py` | Host tool: monitor, record/decode logs, accel and mag calibration, live 3D view |
 | `tools/viewer/` | The live 3D attitude page served by `imu.py view` |
-| `tools/bench.py` | Filter benchmark on the reference logs; writes `docs/filter-results.md` |
+| `tools/bench.py` | Filter benchmarks on the reference logs; writes `docs/filter-results.md` (attitude) and `docs/altitude-results.md` (altitude) |
 | `data/reference/` | Reference recordings and the calibration they were made with |
 | `tools/prep_image.py` | Rotates, shrinks and strips metadata from photos for `docs/img` |
 | `docs/` | Filter results and their plots, hardware build notes and photos |
