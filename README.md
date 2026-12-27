@@ -4,9 +4,16 @@ Real-time attitude and altitude estimator using a raw 9-DoF IMU on a Nucleo-F411
 Firmware is C++20 on FreeRTOS, built with CMake + the Arm GNU Toolchain and flashed/debugged with OpenOCD
 through the on-board ST-LINK. Peripherals are driven at register level through the CMSIS device headers (no HAL).
 
-![The phase 1 prototype: Nucleo-F411RE and ICM-20948 breakout](docs/img/phase1-overview.jpg)
+![The current build: the Nucleo-F411RE and a breadboard with the ICM-20948 IMU and BMP388 barometer](docs/img/phase2-overview.jpg)
 
-Photos and notes on the hardware build are in [docs/phase1-prototype.md](docs/phase1-prototype.md).
+Build phases, each with photos, its as-built wiring and results:
+
+1. [Phase 1 prototype](docs/phase1-prototype.md): Nucleo-F411RE and ICM-20948; calibration, the
+   Mahony filter and the MEKF.
+2. [Phase 2: barometer and altitude](docs/phase2-barometer.md): BMP388, the vertical Kalman filter
+   with rest detection, and the live 3D view. **Current build.**
+3. [Phase 3: second IMU](docs/phase3-second-imu.md): LSM6DSOX + LIS3MDL, to compare against the
+   ICM-20948. Planned.
 
 ## Toolchain setup (macOS)
 
@@ -64,7 +71,8 @@ On the same breadboard and the same SCL/SDA lines as the ICM-20948.
 | SDI | SDA (D14, PB9) |
 | SDO, CS, INT, 3Vo | not connected; the board pulls SDO high, so the address is 0x77 (0x76 with SDO to GND) |
 
-Each build phase keeps its own as-built wiring and photos, starting with [docs/phase1-prototype.md](docs/phase1-prototype.md).
+Each build phase keeps its own as-built wiring and photos: [phase 1](docs/phase1-prototype.md),
+[phase 2](docs/phase2-barometer.md) (this wiring).
 
 The firmware scans I2C1 at boot, then samples the ICM-20948 at 562.5 Hz over 400 kHz I2C on its
 data-ready interrupt and prints accel, gyro and magnetometer readings at 10 Hz plus a timing and

@@ -61,6 +61,15 @@ GND on the power header. The red wire of the twisted pair goes to D7 for INT.
 - **Unused pins:** FSYNC is tied to ground as the datasheet asks; the auxiliary I2C pins (ACL, ADA)
   are left open, since the firmware reads the magnetometer through the chip itself.
 
+## The live view
+
+![The first version of the viewer: the breadboard model with roll, pitch and heading and an attitude indicator](img/phase1-viewer.jpg)
+
+The first version of `uv run tools/imu.py view` (2026-12-23) drew the breadboard in 3D from the
+board's Mahony estimate, with roll, pitch, heading and an attitude indicator. It drew the forward
+arrow on the model backwards (here it points at the chip rather than along body x); that was fixed
+when the filter metrics were added. The current viewer is shown in [phase 2](phase2-barometer.md#the-live-view).
+
 ## What this build achieved
 
 - 562.5 Hz sampling with no missed samples, bus errors or false interrupts over long recordings.
@@ -73,4 +82,4 @@ GND on the power header. The red wire of the twisted pair goes to D7 for INT.
 - **Magnetic environment:** the breadboard's spring clips, the header pins and the nearby desk distort
   the field. Calibration corrects the parts that move with the sensor, but the desk's field varied
   from 44 to 66 µT between sessions, so heading is only good to several degrees here.
-- **No barometer:** altitude needs one. Phase 2 adds a BMP388 on the same I2C bus.
+- **No barometer:** altitude needs one. [Phase 2](phase2-barometer.md) adds a BMP388 on the same I2C bus.
