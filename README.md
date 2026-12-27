@@ -95,6 +95,20 @@ filter id and the MEKF's uncertainties; protocol 5 added Baro frames). `decode` 
 in the same columns as `fusion-replay` output, so a replay of the log on the Mac can be compared
 with what the board computed.
 
+## Altitude
+
+The vertical Kalman filter (`fusion::VerticalKf`) runs on every IMU sample after the MEKF, on the
+MEKF's attitude, and takes each barometer reading after the attitude step of the sample it came
+with (the order `fusion-replay --alt` uses). It estimates height from where it started (its
+reference pressure, the first half second after boot), vertical speed and the vertical
+accelerometer bias. The console prints an `alt` line at 10 Hz (height, vertical speed, their 1σ,
+the bias) and its cost once a second: about 5 µs per IMU sample and 8 µs per barometer reading in
+the Release build (0.3% of the CPU). While logging, it sends an Altitude frame with each pair of
+Attitude frames (112.5 Hz, log protocol 6); `decode` writes them to `<log>_board_alt.csv`. Board
+and replay agree to 0.01 m once the replay's filter has settled (the replay starts cold at the
+start of the log; the board's filter has run since boot). How well it works, against measured
+heights: [docs/altitude-results.md](docs/altitude-results.md).
+
 To build the firmware against a working copy of the library before its changes are committed:
 `cmake --preset release -DIMU_FUSION_DIR=$HOME/code/imu-fusion` (configure again without it, or
 with `-UIMU_FUSION_DIR`, to go back to the submodule).
@@ -118,6 +132,10 @@ For documentation photos:
 - **Hold** (or the space bar) freezes the display while you take the photo of the board.
 - **Light** switches to a light background, which prints better.
 - **Screenshot** saves a PNG of the view with the readouts and the attitude indicator.
+
+The **height panel** (bottom left, once the barometer is running) shows the vertical filter's
+height and vertical speed, their 1σ, the bias, the raw barometer height and the last 30 s as a
+strip chart. **Zero** there makes the current height the zero, for photos at a known height.
 
 The **filter metrics** under the angles are live versions of the benchmark scores below, with one
 column per filter the board runs: the tilt error against gravity from the accelerometer (while

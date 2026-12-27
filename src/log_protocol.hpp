@@ -18,14 +18,16 @@
 
 namespace logproto {
 
-inline constexpr uint8_t kProtocolVersion = 5;  // 3: filter id in Attitude frames; 4: uncertainties;
-                                                // 5: Baro frames, baro counters in Stats
+inline constexpr uint8_t kProtocolVersion = 6;  // 3: filter id in Attitude frames; 4: uncertainties;
+                                                // 5: Baro frames, baro counters in Stats;
+                                                // 6: Altitude frames
 
 enum class FrameType : uint8_t {
     Imu = 0x01,    // every accel/gyro sample
     Mag = 0x02,    // every new magnetometer sample
     Attitude = 0x03,  // the on-board filter's estimate, every kAttitudeLogDivider-th IMU sample
     Baro = 0x04,   // every new barometer measurement (50 Hz)
+    Altitude = 0x05,  // the vertical filter's estimate, with each pair of Attitude frames
     Info = 0x10,   // at log start and once a second: scales, rate, current gyro bias
     Stats = 0x11,  // once a second: counters
     Text = 0x20,   // console text while logging (UTF-8, no terminator)
@@ -64,6 +66,19 @@ struct BaroPayload {
     uint32_t t_us;        // time of the read; the measurement is up to one poll period (16 ms) older
     float pressure_pa;    // compensated with the chip's factory calibration
     float temp_c;         // the barometer's own temperature
+};
+
+struct AltitudePayload {
+    uint32_t t_us;           // time of the IMU sample the estimate includes
+    float height_m;          // up, from where the filter started (its reference pressure)
+    float vz_mps;            // up positive
+    float accel_bias_mps2;   // estimated vertical accelerometer bias
+    float baro_height_m;     // the last barometer reading as height, before fusion
+    float height_sigma_m;
+    float vz_sigma_mps;
+    uint8_t flags;           // bit 0: initialized
+    uint8_t status;          // fusion::Status of the last IMU update
+    uint16_t update_cycles;  // CPU cycles of that update, saturated at 65535
 };
 
 // Attitude filters, as numbered in Attitude frames (tools/imu.py FILTER_NAMES matches).
@@ -105,6 +120,7 @@ inline constexpr uint8_t kBaroIdBmp388 = 1;
 inline constexpr uint8_t kMagFlagOverflow = 1U << 0;
 inline constexpr uint8_t kAttFlagInitialized = 1U << 0;
 inline constexpr uint8_t kAttFlagHeading = 1U << 1;
+inline constexpr uint8_t kAltFlagInitialized = 1U << 0;
 inline constexpr uint32_t kAttitudeLogDivider = 5;  // 112.5 Hz at 562.5 Hz
 
 // Largest payload: Text frames are cut to this length.
@@ -119,6 +135,7 @@ static_assert(sizeof(AttitudePayload) == 52);
 static_assert(sizeof(AttitudePayload) <= kMaxPayload);
 static_assert(sizeof(StatsPayload) == 36);
 static_assert(sizeof(BaroPayload) == 12);
+static_assert(sizeof(AltitudePayload) == 32);
 static_assert(sizeof(InfoPayload) <= kMaxPayload);
 
 inline uint16_t crc16(const uint8_t* data, std::size_t len, uint16_t crc = 0xFFFF) {

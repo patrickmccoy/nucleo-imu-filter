@@ -44,13 +44,14 @@ LOG_DIR = ROOT / "logs"
 
 BAUD = 921600
 GRAVITY = 9.80665
-PROTOCOL_VERSIONS = (1, 2, 3, 4, 5)  # 2 added Attitude frames, 3 a filter id in them, 4 uncertainties,
-                                     # 5 Baro frames and baro counters in Stats
+PROTOCOL_VERSIONS = (1, 2, 3, 4, 5, 6)  # 2 added Attitude frames, 3 a filter id in them, 4 uncertainties,
+                                        # 5 Baro frames and baro counters in Stats, 6 Altitude frames
 
-FT_IMU, FT_MAG, FT_ATT, FT_BARO, FT_INFO, FT_STATS, FT_TEXT = 0x01, 0x02, 0x03, 0x04, 0x10, 0x11, 0x20
+FT_IMU, FT_MAG, FT_ATT, FT_BARO, FT_ALT, FT_INFO, FT_STATS, FT_TEXT = 0x01, 0x02, 0x03, 0x04, 0x05, 0x10, 0x11, 0x20
 IMU_FMT = struct.Struct("<I3h3hh")
 MAG_FMT = struct.Struct("<I3hB")
 BARO_FMT = struct.Struct("<Iff")          # t_us, pressure Pa, temperature C
+ALT_FMT = struct.Struct("<I6fBBH")       # t_us, height, vz, accel bias, baro height, sigma h, sigma vz, flags, status, cycles
 ATT2_FMT = struct.Struct("<I4f3fBBH")      # protocol 2: Mahony only
 ATT3_FMT = struct.Struct("<I4f3fBBHB3x")   # protocol 3: + filter id
 ATT_FMT = struct.Struct("<I4f3fBBHB3x3f")  # protocol 4: + tilt, heading and z bias sigma
@@ -276,7 +277,7 @@ def read_log(path):
     """Decodes a raw .bin recording into arrays of SI values (uncalibrated, gyro bias not removed)."""
     dec = FrameDecoder()
     # The recording starts with the "log on" reply; frames start after its delimiter.
-    imu, mag, baro, att, stats, infos, texts = [], [], [], [], [], [], []
+    imu, mag, baro, alt, att, stats, infos, texts = [], [], [], [], [], [], [], []
     with open(path, "rb") as f:
         data = f.read()
     for ftype, p in dec.feed(data):
@@ -286,6 +287,8 @@ def read_log(path):
             mag.append(MAG_FMT.unpack(p))
         elif ftype == FT_BARO and len(p) == BARO_FMT.size:
             baro.append(BARO_FMT.unpack(p))
+        elif ftype == FT_ALT and len(p) == ALT_FMT.size:
+            alt.append(ALT_FMT.unpack(p))
         elif ftype == FT_ATT and unpack_attitude(p) is not None:
             att.append(unpack_attitude(p))
         elif ftype == FT_INFO and len(p) == INFO_FMT.size:
@@ -315,6 +318,7 @@ def read_log(path):
         "t_baro": unwrap_us(baro[:, 0].astype(np.int64)),
         "pressure": baro[:, 1],
         "baro_temp": baro[:, 2],
+        "alt": np.array(alt, dtype=np.float64).reshape(-1, 10),
         "stats": np.array(stats, dtype=np.int64).reshape(-1, 9),
         "att": np.array(att, dtype=np.float64).reshape(-1, ATT_FIELDS),
         "texts": texts,
@@ -436,6 +440,21 @@ def write_attitude_one(att, path, t0):
                     f"{sg[i,0]:.4f},{sg[i,1]:.4f},{sg[i,2]:.5f}\n")
 
 
+def write_altitude(alt, stem, t0):
+    """The on-board vertical filter's estimates as <log>_board_alt.csv, in fusion-replay --alt's
+    columns (plus update time). Heights are from where the board's filter started, which is not
+    the start of the log."""
+    name = f"{stem.name}_board_alt.csv"
+    t = unwrap_us(alt[:, 0].astype(np.int64))
+    with open(stem.parent / name, "w") as f:
+        f.write("t_us,height_m,vz_mps,accel_bias_mps2,baro_height_m,height_sigma_m,vz_sigma_mps,flags,update_us\n")
+        for i in range(len(alt)):
+            a = alt[i]
+            f.write(f"{t[i] - t0},{a[1]:.4f},{a[2]:.4f},{a[3]:.5f},{a[4]:.4f},{a[5]:.4f},{a[6]:.4f},"
+                    f"{int(a[7])},{a[9] / 100:.2f}\n")
+    return name
+
+
 def decode(path, quiet=False, cal_path=None, out_dir=None):
     """Decodes a .bin log. cal_path: calibration JSON to apply (default calibration/icm20948.json);
     out_dir: where to write the CSVs and JSON (default: next to the log)."""
@@ -471,6 +490,8 @@ def decode(path, quiet=False, cal_path=None, out_dir=None):
         outputs.append(f"{stem.name}_baro.csv")
     if len(log["att"]):
         outputs += write_attitude(log["att"], stem, t0)
+    if len(log["alt"]):
+        outputs.append(write_altitude(log["alt"], stem, t0))
     if cal_path.exists():
         cal = json.loads(cal_path.read_text())
         meta["calibration_file"] = cal
@@ -998,6 +1019,8 @@ class LiveFeed:
         self.accel = deque(maxlen=int(self.REST_WINDOW_S * 600))  # (t_s, accel in body axes)
         self.last_moving = None  # time of the last sample that failed the rest test
         self.filters = {}  # name -> {"latest": dict, "hist": deque of (t_s, roll, pitch, yaw), "times": deque}
+        self.altitude = None  # latest Altitude frame as a dict
+        self.alt_hist = deque(maxlen=120 * 60)  # (t_s, height, vz) for the last minute
         self.dropped = 0
         self.t_last = 0.0
 
@@ -1040,6 +1063,13 @@ class LiveFeed:
                     "sigma": ({"tilt": float(np.degrees(v[12])), "heading": float(np.degrees(v[13])),
                                "bias_z": float(np.degrees(v[14]))} if v[12] > 0 else None),
                 }
+        elif ftype == FT_ALT and len(p) == ALT_FMT.size:
+            v = ALT_FMT.unpack(p)
+            with self.lock:
+                self.alt_hist.append((v[0] * 1e-6, v[1], v[2]))
+                self.altitude = {"height": v[1], "vz": v[2], "accel_bias": v[3], "baro_height": v[4],
+                                 "sigma_height": v[5], "sigma_vz": v[6], "initialized": bool(v[7] & 1),
+                                 "update_us": v[9] / 100}
         elif ftype == FT_STATS and unpack_stats(p) is not None:
             self.dropped = unpack_stats(p)[6]
 
@@ -1079,7 +1109,15 @@ class LiveFeed:
                 ts = fl["times"]
                 rate = (len(ts) - 1) / (ts[-1] - ts[0]) if len(ts) > 1 and ts[-1] > ts[0] else 0.0
                 filters[name] = dict(fl["latest"], rate=rate, metrics=self._metrics(fl, rest_s, a_mean))
-            return {"filters": filters, "rest_s": rest_s, "bad": link.decoder.bad, "dropped": self.dropped}
+            altitude = None
+            if self.altitude is not None:
+                h = list(self.alt_hist)
+                t_end = h[-1][0]
+                # The last 30 s at ~10 Hz for the page's strip chart.
+                trace = [(round(x[0] - t_end, 2), round(x[1], 3)) for x in h[::11] if x[0] > t_end - 30.0]
+                altitude = dict(self.altitude, trace=trace)
+            return {"filters": filters, "altitude": altitude, "rest_s": rest_s, "bad": link.decoder.bad,
+                    "dropped": self.dropped}
 
 
 def cmd_view(args):
