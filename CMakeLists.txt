@@ -77,6 +77,9 @@ add_executable(firmware
     src/telemetry.cpp
     src/drivers/icm20948.cpp
     src/drivers/bmp388.cpp
+    src/drivers/lsm6dsox.cpp
+    src/drivers/lis3mdl.cpp
+    src/imu2_task.cpp
     src/rtos_hooks.cpp
     src/cpp_runtime.cpp)
 set_target_properties(firmware PROPERTIES OUTPUT_NAME nucleo-imu-filter)

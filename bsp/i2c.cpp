@@ -1,11 +1,16 @@
 // I2C1 master driver (STM32F4 legacy I2C peripheral), polled.
 // The receive sequences follow RM0383 section 18.3.3 and AN2824 for the 1-, 2- and N-byte cases.
+// Several tasks share the bus: once the scheduler runs, each public call holds a mutex for the
+// whole transfer (priority inheritance keeps the sensor task's wait to one transfer).
 
 #include "board.hpp"
 
+#include "FreeRTOS.h"
+#include "semphr.h"
 #include "stm32f4xx.h"
 
 namespace bsp::i2c {
+
 
 namespace {
 
@@ -162,7 +167,7 @@ const char* to_string(Status s) {
     return "?";
 }
 
-Status init(Speed speed) {
+Status init_unlocked(Speed speed) {
     g_speed = speed;
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIOBEN;
     RCC->APB1ENR |= RCC_APB1ENR_I2C1EN;
@@ -180,9 +185,9 @@ Status init(Speed speed) {
     return reset_bus() ? Status::Ok : Status::BusStuck;
 }
 
-Status recover() { return reset_bus() ? Status::Ok : Status::BusStuck; }
+Status recover_unlocked() { return reset_bus() ? Status::Ok : Status::BusStuck; }
 
-bool probe(uint8_t addr) {
+bool probe_unlocked(uint8_t addr) {
     if (wait_not_busy() != Status::Ok && !reset_bus()) {
         return false;
     }
@@ -196,7 +201,7 @@ bool probe(uint8_t addr) {
     return false;
 }
 
-Status write_regs(uint8_t addr, uint8_t reg, const uint8_t* data, std::size_t len) {
+Status write_regs_unlocked(uint8_t addr, uint8_t reg, const uint8_t* data, std::size_t len) {
     if (wait_not_busy() != Status::Ok && !reset_bus()) {
         return Status::BusStuck;
     }
@@ -218,7 +223,7 @@ Status write_regs(uint8_t addr, uint8_t reg, const uint8_t* data, std::size_t le
     return Status::Ok;
 }
 
-Status read_regs(uint8_t addr, uint8_t reg, uint8_t* data, std::size_t len) {
+Status read_regs_unlocked(uint8_t addr, uint8_t reg, uint8_t* data, std::size_t len) {
     if (len == 0) {
         return Status::Ok;
     }
@@ -301,6 +306,61 @@ Status read_regs(uint8_t addr, uint8_t reg, uint8_t* data, std::size_t len) {
         *p = static_cast<uint8_t>(I2C1->DR);
     }
     return Status::Ok;
+}
+
+namespace {
+
+SemaphoreHandle_t g_mutex = nullptr;
+
+// Held for one transfer; a no-op before the scheduler starts (the boot-time scan).
+class BusLock {
+public:
+    BusLock() : held_(xTaskGetSchedulerState() == taskSCHEDULER_RUNNING && g_mutex != nullptr) {
+        if (held_) {
+            xSemaphoreTake(g_mutex, portMAX_DELAY);
+        }
+    }
+    ~BusLock() {
+        if (held_) {
+            xSemaphoreGive(g_mutex);
+        }
+    }
+    BusLock(const BusLock&) = delete;
+    BusLock& operator=(const BusLock&) = delete;
+
+private:
+    bool held_;
+};
+
+}  // namespace
+
+Status init(Speed speed) {
+    if (g_mutex == nullptr) {
+        g_mutex = xSemaphoreCreateMutex();
+        configASSERT(g_mutex != nullptr);
+    }
+    BusLock lock;
+    return init_unlocked(speed);
+}
+
+Status recover() {
+    BusLock lock;
+    return recover_unlocked();
+}
+
+bool probe(uint8_t addr) {
+    BusLock lock;
+    return probe_unlocked(addr);
+}
+
+Status write_regs(uint8_t addr, uint8_t reg, const uint8_t* data, std::size_t len) {
+    BusLock lock;
+    return write_regs_unlocked(addr, reg, data, len);
+}
+
+Status read_regs(uint8_t addr, uint8_t reg, uint8_t* data, std::size_t len) {
+    BusLock lock;
+    return read_regs_unlocked(addr, reg, data, len);
 }
 
 }  // namespace bsp::i2c

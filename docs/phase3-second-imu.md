@@ -1,6 +1,7 @@
 # Phase 3: second IMU (LSM6DSOX + LIS3MDL)
 
-**Status: planned.** The board is on hand and photographed; it is not wired yet.
+**Status: in progress.** Steps 1–3 of the plan are done: wired, both drivers running, both IMUs
+logged together. The mountings are measured next (step 4).
 
 Phase 3 adds a second 9-DoF sensor set to the [phase 2](phase2-barometer.md) breadboard: an
 LSM6DSOX accelerometer and gyro and an LIS3MDL magnetometer on one breakout. It joins the same I2C
@@ -30,7 +31,7 @@ the silkscreen.
   both chips.
 - **Ranges** (back): accelerometer ±2–16 g, gyro ±125–2000°/s, magnetometer ±4–16 gauss.
 
-## Planned wiring
+## Wiring as built
 
 | Breakout | Connects to |
 | --- | --- |
@@ -47,22 +48,43 @@ the silkscreen.
   spare pin later if polling proves too coarse.
 - **Pull-ups:** the board's own pull-ups sit in parallel with the 2.0 kΩ ones; the combined value
   stays within spec at 400 kHz.
-- **Mounting:** flat and rigid on the breadboard, close to the ICM-20948. Any orientation works, as
-  long as it never moves relative to the ICM-20948 afterwards.
-- **Bus time:** the ICM-20948 uses about 34% of the bus now; the LSM6DSOX at 416 Hz plus the
-  LIS3MDL at about 80 Hz add roughly 15–20%. If that gets tight, the LSM6DSOX can move to SPI.
+- **Mounting:** flat on the breadboard next to the ICM-20948, its X axis forward and Z up. The
+  ICM-20948 was turned right side up at the same time (it sat upside down in phases 1 and 2), so
+  its mounting, and its magnetometer calibration, have to be measured again.
+- **Bus time:** the ICM-20948 uses about 34% of the bus; the LSM6DSOX (0.4 ms per read at 405 Hz)
+  and the LIS3MDL add about 18%.
+
+## Bring-up findings
+
+- **INT1 is the LSM6DSOX's data-ready pin**, as on the Adafruit board: it pulses at the sample
+  rate. The chip's clock runs 2.6% slow, so "416 Hz" is 405 Hz here; the samples carry the
+  Nucleo's timestamps, so nothing depends on the nominal rate.
+- **The ICM-20948 delays its data-ready pulse while the bus is busy**, even with traffic for
+  another chip. With the two IMUs reading independently, about one ICM-20948 sample in five came
+  late by up to 0.4 ms (one LSM6DSOX read), and its timestamps spread from 1777–1781 µs apart to
+  1385–2170 µs. A busy-wait of the same length in place of the read changed nothing; only bus
+  traffic did. The fix is a bus window: the sensor task signals after its own transfers for each
+  sample, and the second IMU's task (one priority above it, so it starts at once) reads in the
+  rest of that period if the transfers fit before the next ICM-20948 sample. Spacing is back to
+  1776–1780 µs, and the LSM6DSOX misses nothing.
+- **The LIS3MDL's address pin floats on this clone.** Most polls at 0x1C got no acknowledge; every
+  time, the chip answered at 0x1E instead. The Adafruit board ties SA1 low through a resistor
+  (closing the ADM jumper ties it high); this board evidently lacks the resistor. The driver now
+  follows the address (on a NACK it tries the other once), which brings it from 27 Hz to about
+  79 Hz, with an occasional error when the pin changes mid-transfer. The fix is hardware: tie SA1
+  to GND (0x1C) or to 3V3 (0x1E).
 
 ## Plan
 
-1. **Wire and scan.** Both chips answer at their addresses in the boot scan.
-2. **Drivers.** LSM6DSOX at ±4 g, ±500°/s and 416 Hz with data-ready on the interrupt pin;
-   LIS3MDL polled at about 80 Hz. Each with its own timestamps and error counters, like the
-   ICM-20948.
-3. **Logging.** Log format 7 tags each IMU and magnetometer sample with its sensor; `decode` writes
-   separate CSVs per sensor.
-4. **Mounting rotation, measured.** Turn the breadboard through all three axes and fit the rotation
-   that maps the new gyro onto the ICM-20948's. That gives the new sensor's chip-to-body rotation
-   directly; the two accelerometers agreeing on gravity checks it.
+1. **Wire and scan.** Done: both chips answer at their addresses in the boot scan.
+2. **Drivers.** Done: LSM6DSOX at ±4 g, ±500°/s and 416 Hz nominal with pulsed data-ready on INT1;
+   LIS3MDL polled every 4th sample at 80 Hz, ultra-high-performance, ±4 gauss. Each with its own
+   timestamps, error counters and health line, like the ICM-20948.
+3. **Logging.** Done: log format 7 adds Imu2, Mag2, Info2 and Stats2 frames (older logs still
+   decode); `decode` writes `_imu2.csv` and `_mag2.csv` in the chip's axes.
+4. **Mountings, measured.** `cal mount` on one recording (level, nose up, right side down) gives
+   each chip's forward, right and down axes from gravity, for both IMUs at once. The two fitted
+   rotations agreeing to within a few degrees checks it.
 5. **Calibration.** Boot gyro bias, the six-position accelerometer calibration and the magnetometer
    ellipsoid fit for the new sensors, with a `--sensor` option on `cal` and one calibration file per
    sensor. Both magnetometers share the breadboard's iron, so both are calibrated in place.
@@ -83,5 +105,4 @@ Steps 1–6 are needed whatever step 7 decides, and the filters don't change unt
 
 ## Open questions
 
-- Where it sits on the breadboard and which way its axes face, once mounted.
 - Whether the LIS3MDL is better than the ICM-20948's magnetometer on this breadboard.

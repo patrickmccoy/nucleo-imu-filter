@@ -32,9 +32,12 @@ add_executable(host_tests
     test_calibration.cpp
     test_icm20948.cpp
     test_bmp388.cpp
+    test_lsm6dsox_lis3mdl.cpp
     fakes/fake_i2c.cpp
     ${REPO}/src/drivers/icm20948.cpp
-    ${REPO}/src/drivers/bmp388.cpp)
+    ${REPO}/src/drivers/bmp388.cpp
+    ${REPO}/src/drivers/lsm6dsox.cpp
+    ${REPO}/src/drivers/lis3mdl.cpp)
 # fakes/ first, so the drivers' FreeRTOS includes find the stand-ins.
 target_include_directories(host_tests PRIVATE fakes ${CMAKE_CURRENT_SOURCE_DIR} ${REPO}/src ${REPO}/bsp)
 target_compile_definitions(host_tests PRIVATE TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../data")

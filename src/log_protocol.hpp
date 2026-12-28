@@ -18,9 +18,10 @@
 
 namespace logproto {
 
-inline constexpr uint8_t kProtocolVersion = 6;  // 3: filter id in Attitude frames; 4: uncertainties;
+inline constexpr uint8_t kProtocolVersion = 7;  // 3: filter id in Attitude frames; 4: uncertainties;
                                                 // 5: Baro frames, baro counters in Stats;
-                                                // 6: Altitude frames
+                                                // 6: Altitude frames;
+                                                // 7: second IMU (Imu2, Mag2, Info2, Stats2)
 
 enum class FrameType : uint8_t {
     Imu = 0x01,    // every accel/gyro sample
@@ -28,8 +29,12 @@ enum class FrameType : uint8_t {
     Attitude = 0x03,  // the on-board filter's estimate, every kAttitudeLogDivider-th IMU sample
     Baro = 0x04,   // every new barometer measurement (50 Hz)
     Altitude = 0x05,  // the vertical filter's estimate, with each pair of Attitude frames
+    Imu2 = 0x06,   // every sample of the second IMU (LSM6DSOX): ImuPayload, scales in Info2
+    Mag2 = 0x07,   // every sample of the second magnetometer (LIS3MDL): MagPayload, flag = overrun
     Info = 0x10,   // at log start and once a second: scales, rate, current gyro bias
     Stats = 0x11,  // once a second: counters
+    Info2 = 0x12,  // the second IMU's scales, rates and gyro bias, at log start and once a second
+    Stats2 = 0x13, // the second IMU's counters, once a second
     Text = 0x20,   // console text while logging (UTF-8, no terminator)
 };
 
@@ -112,9 +117,37 @@ struct StatsPayload {
     uint32_t baro_samples;    // protocol 5
     uint32_t baro_errors;     // failed barometer reads
 };
+// Second IMU (protocol 7). Imu2 and Mag2 frames reuse ImuPayload and MagPayload, in that chip's
+// own axes and counts.
+struct Info2Payload {
+    uint8_t imu_id;           // 2 = LSM6DSOX, 0 = none
+    uint8_t mag_id;           // 1 = LIS3MDL, 0 = none
+    uint8_t gyro_bias_valid;
+    uint8_t reserved;
+    float imu_rate_hz;
+    float mag_rate_hz;
+    float accel_scale;        // m/s^2 per count
+    float gyro_scale;         // rad/s per count
+    float mag_scale;          // uT per count
+    float temp_scale;         // deg C per count
+    float temp_offset;        // deg C
+    float gyro_bias[3];       // rad/s, measured at rest on the board, chip axes
+};
+
+struct Stats2Payload {
+    uint32_t t_us;
+    uint32_t imu_samples;     // since the last Stats2 frame
+    uint32_t mag_samples;
+    uint32_t missed;
+    uint32_t bus_errors;
+    uint32_t int_glitches;
+    uint32_t mag_overruns;
+};
 #pragma pack(pop)
 
 inline constexpr uint8_t kImuIdIcm20948 = 1;
+inline constexpr uint8_t kImuIdLsm6dsox = 2;
+inline constexpr uint8_t kMagIdLis3mdl = 1;
 inline constexpr uint8_t kBaroIdNone = 0;
 inline constexpr uint8_t kBaroIdBmp388 = 1;
 inline constexpr uint8_t kMagFlagOverflow = 1U << 0;
@@ -138,6 +171,8 @@ static_assert(sizeof(StatsPayload) == 36);
 static_assert(sizeof(BaroPayload) == 12);
 static_assert(sizeof(AltitudePayload) == 32);
 static_assert(sizeof(InfoPayload) <= kMaxPayload);
+static_assert(sizeof(Info2Payload) == 44);
+static_assert(sizeof(Stats2Payload) == 28);
 
 inline uint16_t crc16(const uint8_t* data, std::size_t len, uint16_t crc = 0xFFFF) {
     for (std::size_t i = 0; i < len; ++i) {

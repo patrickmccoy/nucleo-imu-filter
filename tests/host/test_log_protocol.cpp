@@ -163,6 +163,29 @@ std::vector<uint8_t> golden_log() {
     StatsPayload stats{1'005'334, 562, 98, 0, 0, 0, 0, 49, 0};
     add(frame_of(FrameType::Stats, stats));
 
+    // The second IMU (protocol 7): scales, two samples, a magnetometer sample, counters.
+    Info2Payload info2{};
+    info2.imu_id = kImuIdLsm6dsox;
+    info2.mag_id = kMagIdLis3mdl;
+    info2.gyro_bias_valid = 1;
+    info2.imu_rate_hz = 416.0f;
+    info2.mag_rate_hz = 80.0f;
+    info2.accel_scale = 0.122e-3f * 9.80665f;
+    info2.gyro_scale = 17.5e-3f * 3.14159265f / 180.0f;
+    info2.mag_scale = 100.0f / 6842.0f;
+    info2.temp_scale = 1.0f / 256.0f;
+    info2.temp_offset = 25.0f;
+    info2.gyro_bias[1] = 0.004f;
+    add(frame_of(FrameType::Info2, info2));
+    for (uint32_t i = 0; i < 2; ++i) {
+        ImuPayload imu2{1'000'500 + i * 2404, {0, 0, 8197}, {0, static_cast<int16_t>(-i), 0}, -512};
+        add(frame_of(FrameType::Imu2, imu2));
+    }
+    MagPayload mag2{1'002'904, {684, -6842, 0}, kMagFlagOverflow};
+    add(frame_of(FrameType::Mag2, mag2));
+    Stats2Payload stats2{1'005'334, 405, 79, 1, 2, 0, 3};
+    add(frame_of(FrameType::Stats2, stats2));
+
     const char text[] = "hello from the board";
     uint8_t buf[kMaxFrame];
     const std::size_t n = encode(FrameType::Text, text, sizeof text - 1, buf);

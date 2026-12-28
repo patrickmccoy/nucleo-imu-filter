@@ -71,14 +71,40 @@ On the same breadboard and the same SCL/SDA lines as the ICM-20948.
 | SDI | SDA (D14, PB9) |
 | SDO, CS, INT, 3Vo | not connected; the board pulls SDO high, so the address is 0x77 (0x76 with SDO to GND) |
 
+### LSM6DSOX + LIS3MDL breakout (second IMU)
+
+A clone of Adafruit's 9-DoF board, on the same SCL/SDA lines.
+
+| Breakout | Connects to |
+| --- | --- |
+| VIN | 3V3 |
+| GND | GND |
+| SCL | SCL (D15, PB8) |
+| SDA | SDA (D14, PB9) |
+| INT1 (LSM6DSOX data-ready) | D6 (PB10, EXTI10), twisted with a ground wire |
+| INT2, INTM, DRDY, 3Vo | not connected |
+
+The LSM6DSOX answers at 0x6A. The LIS3MDL's address pin (SA1) floats on this clone, so it answers
+at 0x1C or 0x1E from one transfer to the next; the driver follows it and the `-- imu2` line says
+"LIS3MDL address changing" until SA1 is tied (see [phase 3](docs/phase3-second-imu.md)).
+
 Each build phase keeps its own as-built wiring and photos: [phase 1](docs/phase1-prototype.md),
-[phase 2](docs/phase2-barometer.md) (this wiring).
+[phase 2](docs/phase2-barometer.md), [phase 3](docs/phase3-second-imu.md) (this wiring).
 
 The firmware scans I2C1 at boot, then samples the ICM-20948 at 562.5 Hz over 400 kHz I2C on its
 data-ready interrupt and prints accel, gyro and magnetometer readings at 10 Hz plus a timing and
 health line every second. The breakout's own pull-ups are too weak for 400 kHz; without the extra
 resistors, set `kFastBus = false` in `src/sensor_task.cpp` for 100 kHz and 225 Hz. An untwisted INT
 wire picks up false edges from the I2C lines; they are filtered and counted as `INT glitches`.
+
+The second IMU has its own task: the LSM6DSOX at 416 Hz nominal (405 Hz on this chip's clock) on
+its INT1 interrupt, ±4 g and ±500°/s, and the LIS3MDL polled every 4th sample, 80 Hz, ±4 gauss.
+Its samples are logged (`decode` writes `_imu2.csv` and `_mag2.csv`, in its chip axes) but not
+fused yet, and it prints an `imu2` reading and a `-- imu2` health line once a second. It reads only
+in a bus window: the ICM-20948 holds back its data-ready pulse while the bus carries traffic, even
+for another chip, which put up to 0.4 ms of error into its timestamps when the two IMUs read
+independently. The sensor task opens the window after its own transfers for each sample, and the
+second IMU's task, one priority above it, uses the rest of that period.
 
 The BMP388 runs at 50 Hz (pressure oversampling x8, temperature x1, its IIR filter off) and is read
 on every 9th IMU sample, so each measurement is picked up at most 16 ms after it completes. Pressure
@@ -183,9 +209,18 @@ cmake --build --preset debug --target flash   # rebuild with the new calibration
 
 Each writes `calibration/icm20948.json` (results and fit residuals) and regenerates
 `src/calibration_data.hpp` from it. The same file holds the mounting rotation (`mount.chip_to_body`)
-from the chip's axes to the body frame (forward, right, down). The breakout sits upside down with
-the ribbon cable to the Nucleo at the rear, so forward is chip −Y, right is chip +X and down is
-chip +Z. After editing it, run `uv run tools/imu.py header` and rebuild. The recordings they make stay in `logs/`, and
+from the chip's axes to the body frame (forward, right, down), measured rather than read off the
+silkscreen:
+
+```sh
+uv run tools/imu.py record -s 40 -o logs/mount.bin   # level 5 s, nose up 5 s, level, right side down 5 s, level
+uv run tools/imu.py cal mount --log logs/mount.bin   # both IMUs; writes the mountings and the header
+```
+
+Tilt 30–60° each time and hold still. It finds the still stretches, works out each chip's forward,
+right and down axes from gravity, and saves the nearest axis-aligned rotation (to
+`calibration/icm20948.json`, and `calibration/lsm6dsox.json` for the second IMU). After editing a
+mounting by hand, run `uv run tools/imu.py header` and rebuild. The recordings they make stay in `logs/`, and
 `cal accel --log FILE` / `cal mag --log FILE` fit again from one.
 
 To record raw data for replay through the filters:
@@ -226,14 +261,15 @@ tools/ci/host_coverage.sh                  # line coverage of src/ (Clang), fail
     simulated I2C bus (`tests/host/fakes`): the init sequence and register values, every error
     path (including a failed transfer at each step of init), the burst-read parsing, the
     magnetometer's axis mapping and new-sample detection, and the BMP388 compensation, checked with
-    calibration words chosen so the datasheet formulas give exact values. FreeRTOS is a stub.
+    calibration words chosen so the datasheet formulas give exact values. The LSM6DSOX and LIS3MDL
+    likewise, including the LIS3MDL following its address when SA1 floats. FreeRTOS is a stub.
   - Options: `-DHOST_TESTS_SANITIZE=ON` (ASan and UBSan), `-DHOST_TESTS_COVERAGE=ON`.
 - **`tests/data/golden_log.bin`:** one frame of every type with known values, written by the C++
   encoder (`UPDATE_GOLDEN=1 build/tests/host_tests` after a protocol change) and decoded by the
   Python tests, so the firmware and `tools/imu.py` stay in step.
 - **`tests/python`** (pytest): `tools/imu.py`'s decoder on the golden log, CSV output and the
   body-frame rotation, older payload versions, the timestamp wrap, the accel and ellipsoid fits on
-  synthetic data with known answers, and that `src/calibration_data.hpp` is exactly what the tool
+  synthetic data with known answers, the mounting fit (`cal mount`) on synthetic poses, and that `src/calibration_data.hpp` is exactly what the tool
   generates from `calibration/icm20948.json`.
 
 What stays untested off the board: the BSP (registers, DMA, interrupts), the FreeRTOS tasks and the
@@ -260,11 +296,11 @@ and heap exhaustion print a message on the serial port, turn LD2 on and stop at 
 | Path | Contents |
 | --- | --- |
 | `cmake/arm-none-eabi.cmake` | Cross toolchain file (Cortex-M4F, hard float, newlib-nano) |
-| `bsp/` | Clock (100 MHz from HSI), LED, USART2 (DMA), I2C1, TIM2 µs timer, IMU interrupt, linker script, syscalls |
+| `bsp/` | Clock (100 MHz from HSI), LED, USART2 (DMA), I2C1 (shared by tasks under a mutex), TIM2 µs timer, IMU interrupts (PA8, PB10), linker script, syscalls |
 | `config/FreeRTOSConfig.h` | Kernel configuration (1 kHz tick, heap_4 48 KiB, priorities) |
 | `src/` | Application, console and commands, sensor task, calibration, binary log frames, RTOS hooks, C++ runtime (`new` → FreeRTOS heap) |
 | `calibration/` | Fitted accel/mag calibration (`icm20948.json`), source of `src/calibration_data.hpp` |
-| `src/drivers/` | ICM-20948 driver (AK09916 magnetometer read through its auxiliary I2C master), BMP388 barometer driver |
+| `src/drivers/` | ICM-20948 driver (AK09916 magnetometer read through its auxiliary I2C master), BMP388 barometer, LSM6DSOX and LIS3MDL (second IMU) |
 | `tools/openocd.cfg` | Nucleo-F411RE ST-LINK config |
 | `tools/imu.py` | Host tool: monitor, record/decode logs, accel and mag calibration, live 3D view |
 | `tools/viewer/` | The live 3D attitude page served by `imu.py view` |

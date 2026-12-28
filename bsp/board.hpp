@@ -99,6 +99,13 @@ void init(Callback on_edge);
 void enable(bool on);
 }  // namespace imu_int
 
+// Data-ready interrupt of the second IMU (LSM6DSOX INT1) on PB10 (D6), rising edge, EXTI10.
+// Same priority and contract as imu_int.
+namespace imu2_int {
+void init(imu_int::Callback on_edge);
+void enable(bool on);
+}  // namespace imu2_int
+
 // DWT cycle counter (100 MHz): for timing code. Wraps every ~43 s; subtract as uint32_t.
 namespace cycles {
 void init();

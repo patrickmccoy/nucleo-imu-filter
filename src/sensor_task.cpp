@@ -9,6 +9,7 @@
 #include "console.hpp"
 #include "drivers/bmp388.hpp"
 #include "drivers/icm20948.hpp"
+#include "imu2_task.hpp"
 #include "fusion/attitude/mahony.hpp"
 #include "fusion/altitude/vertical_kf.hpp"
 #include "fusion/attitude/mekf.hpp"
@@ -335,6 +336,7 @@ void sensor_task(void*) {
     bool baro_new = false;         // a reading for the vertical filter, applied after the attitude step
 
     g_min_edge_spacing_us = static_cast<uint32_t>(0.5e6f / imu.output_rate_hz());
+    const uint32_t icm_period_us = static_cast<uint32_t>(1e6f / imu.output_rate_hz());
     bsp::imu_int::init(on_data_ready);
     bsp::imu_int::enable(true);
 
@@ -426,6 +428,8 @@ void sensor_task(void*) {
                 }
             }
         }
+        // This sample's transfers are done: the second IMU may use the bus until the next edge.
+        imu2_bus_window(t_us, icm_period_us);
 
         if (s.mag_new) {
             if (s.mag_overflow) {

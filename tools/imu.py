@@ -9,9 +9,11 @@ decoding, and accelerometer / magnetometer calibration.
     uv run tools/imu.py monitor               text console; type commands (help, log on, ...)
     uv run tools/imu.py record [-s SECONDS]   record a binary log to logs/, then decode it
     uv run tools/imu.py decode LOG.bin        LOG.bin -> LOG_imu.csv, LOG_mag.csv, LOG_baro.csv, LOG.json
+                                              (and LOG_imu2.csv, LOG_mag2.csv: the second IMU)
     uv run tools/imu.py cal accel             guided six-position accelerometer calibration
     uv run tools/imu.py cal mag               magnetometer ellipsoid fit (rotate the board)
     uv run tools/imu.py cal accel --log F.bin fit from an earlier recording instead
+    uv run tools/imu.py cal mount --log F.bin mounting of both IMUs from a level / nose-up / right-down log
     uv run tools/imu.py view [--record]       live 3D attitude in the browser (tools/viewer)
 
 Calibration results go to calibration/icm20948.json, and src/calibration_data.hpp is generated
@@ -39,15 +41,20 @@ import serial.tools.list_ports
 
 ROOT = Path(__file__).resolve().parent.parent
 CAL_JSON = ROOT / "calibration" / "icm20948.json"
+CAL2_JSON = ROOT / "calibration" / "lsm6dsox.json"  # the second IMU (mounting so far)
 CAL_HEADER = ROOT / "src" / "calibration_data.hpp"
 LOG_DIR = ROOT / "logs"
 
 BAUD = 921600
 GRAVITY = 9.80665
-PROTOCOL_VERSIONS = (1, 2, 3, 4, 5, 6)  # 2 added Attitude frames, 3 a filter id in them, 4 uncertainties,
-                                        # 5 Baro frames and baro counters in Stats, 6 Altitude frames
+PROTOCOL_VERSIONS = (1, 2, 3, 4, 5, 6, 7)  # 2 added Attitude frames, 3 a filter id in them, 4 uncertainties,
+                                           # 5 Baro frames and baro counters in Stats, 6 Altitude frames,
+                                           # 7 the second IMU (Imu2, Mag2, Info2, Stats2)
 
 FT_IMU, FT_MAG, FT_ATT, FT_BARO, FT_ALT, FT_INFO, FT_STATS, FT_TEXT = 0x01, 0x02, 0x03, 0x04, 0x05, 0x10, 0x11, 0x20
+FT_IMU2, FT_MAG2, FT_INFO2, FT_STATS2 = 0x06, 0x07, 0x12, 0x13  # second IMU (LSM6DSOX + LIS3MDL)
+INFO2_FMT = struct.Struct("<BBBB7f3f")  # imu id, mag id, bias valid, -, rates, scales, temp, gyro bias
+STATS2_FMT = struct.Struct("<7I")       # t_us, imu samples, mag samples, missed, bus errors, glitches, mag overruns
 IMU_FMT = struct.Struct("<I3h3hh")
 MAG_FMT = struct.Struct("<I3hB")
 BARO_FMT = struct.Struct("<Iff")          # t_us, pressure Pa, temperature C
@@ -135,6 +142,33 @@ class Info:
             "gyro_bias_rps": self.gyro_bias,
             "gyro_bias_valid": self.gyro_bias_valid,
             "baro": {0: None, 1: "BMP388"}.get(self.baro_id, f"id {self.baro_id}"),
+        }
+
+
+class Info2:
+    """The second IMU's Info2 frame."""
+
+    def __init__(self, payload: bytes):
+        f = INFO2_FMT.unpack(payload)
+        self.imu_id, self.mag_id, self.gyro_bias_valid = f[0], f[1], bool(f[2])
+        (self.rate_hz, self.mag_rate_hz, self.accel_scale, self.gyro_scale, self.mag_scale, self.temp_scale,
+         self.temp_offset) = f[4:11]
+        self.gyro_bias = list(f[11:14])
+
+    def as_dict(self):
+        return {
+            "imu": {2: "LSM6DSOX"}.get(self.imu_id, f"id {self.imu_id}"),
+            "mag": {0: None, 1: "LIS3MDL"}.get(self.mag_id, f"id {self.mag_id}"),
+            "imu_rate_hz": self.rate_hz,
+            "mag_rate_hz": self.mag_rate_hz,
+            "accel_scale_mps2_per_count": self.accel_scale,
+            "gyro_scale_rps_per_count": self.gyro_scale,
+            "mag_scale_uT_per_count": self.mag_scale,
+            "temp_scale_C_per_count": self.temp_scale,
+            "temp_offset_C": self.temp_offset,
+            "gyro_bias_rps": self.gyro_bias,
+            "gyro_bias_valid": self.gyro_bias_valid,
+            "axes": "chip axes (as marked on the breakout)",
         }
 
 
@@ -278,6 +312,7 @@ def read_log(path):
     dec = FrameDecoder()
     # The recording starts with the "log on" reply; frames start after its delimiter.
     imu, mag, baro, alt, att, stats, infos, texts = [], [], [], [], [], [], [], []
+    imu2, mag2, stats2, infos2 = [], [], [], []
     with open(path, "rb") as f:
         data = f.read()
     for ftype, p in dec.feed(data):
@@ -295,6 +330,14 @@ def read_log(path):
             infos.append(Info(p))
         elif ftype == FT_STATS and unpack_stats(p) is not None:
             stats.append(unpack_stats(p))
+        elif ftype == FT_IMU2 and len(p) == IMU_FMT.size:
+            imu2.append(IMU_FMT.unpack(p))
+        elif ftype == FT_MAG2 and len(p) == MAG_FMT.size:
+            mag2.append(MAG_FMT.unpack(p))
+        elif ftype == FT_INFO2 and len(p) == INFO2_FMT.size:
+            infos2.append(Info2(p))
+        elif ftype == FT_STATS2 and len(p) == STATS2_FMT.size:
+            stats2.append(STATS2_FMT.unpack(p))
         elif ftype == FT_TEXT:
             texts.append(p.decode(errors="replace"))
     if not infos:
@@ -322,9 +365,25 @@ def read_log(path):
         "stats": np.array(stats, dtype=np.int64).reshape(-1, 9),
         "att": np.array(att, dtype=np.float64).reshape(-1, ATT_FIELDS),
         "texts": texts,
+        "info2": infos2[0] if infos2 else None,
+        "stats2": np.array(stats2, dtype=np.int64).reshape(-1, 7),
         "frames": dec.frames,
         "bad_frames": dec.bad,
     }
+    imu2 = np.array(imu2, dtype=np.int64).reshape(-1, 8)
+    mag2 = np.array(mag2, dtype=np.int64).reshape(-1, 5)
+    i2 = out["info2"]
+    if i2 is None and (len(imu2) or len(mag2)):
+        sys.exit(f"{path}: second-IMU samples without an Info2 frame")
+    out.update({
+        "t_imu2": unwrap_us(imu2[:, 0]),
+        "accel2": imu2[:, 1:4] * (i2.accel_scale if i2 else 0.0),
+        "gyro2": imu2[:, 4:7] * (i2.gyro_scale if i2 else 0.0),
+        "temp2": imu2[:, 7] * (i2.temp_scale if i2 else 0.0) + (i2.temp_offset if i2 else 0.0),
+        "t_mag2": unwrap_us(mag2[:, 0]),
+        "mag2": mag2[:, 1:4] * (i2.mag_scale if i2 else 0.0),
+        "mag2_overrun": (mag2[:, 4] & 1).astype(bool),
+    })
     return out
 
 
@@ -360,6 +419,19 @@ def summarize(log):
         "baro_rate_hz": round((len(tb) - 1) / ((tb[-1] - tb[0]) * 1e-6), 2) if len(tb) > 1 else 0,
         "baro_errors": int(st[:, 8].sum()) if len(st) else 0,
     }
+    t2, tm2, st2 = log["t_imu2"], log["t_mag2"], log["stats2"]
+    if len(t2) > 1:
+        d2 = (t2[-1] - t2[0]) * 1e-6
+        s.update({
+            "imu2_samples": int(len(t2)),
+            "imu2_rate_hz": round((len(t2) - 1) / d2, 2),
+            "imu2_gaps": int(np.sum(np.diff(t2) > 1.5 * 1e6 / log["info2"].rate_hz)),
+            "mag2_samples": int(len(tm2)),
+            "mag2_rate_hz": round((len(tm2) - 1) / ((tm2[-1] - tm2[0]) * 1e-6), 2) if len(tm2) > 1 else 0,
+            "imu2_board_missed": int(st2[:, 3].sum()) if len(st2) else 0,
+            "imu2_board_bus_errors": int(st2[:, 4].sum()) if len(st2) else 0,
+            "imu2_board_int_glitches": int(st2[:, 5].sum()) if len(st2) else 0,
+        })
     return s
 
 
@@ -373,7 +445,11 @@ def print_summary(s):
     )
     if s["baro_samples"]:
         print(f"  baro {s['baro_samples']} samples, {s['baro_rate_hz']} Hz, {s['baro_errors']} errors")
-    if s["imu_gaps"] or s["bad_frames"] or s["uart_dropped_bytes"]:
+    if "imu2_samples" in s:
+        print(f"  imu2 {s['imu2_samples']} samples, {s['imu2_rate_hz']} Hz, {s['imu2_gaps']} gaps | "
+              f"mag2 {s['mag2_samples']} samples, {s['mag2_rate_hz']} Hz | board: missed {s['imu2_board_missed']}, "
+              f"bus errors {s['imu2_board_bus_errors']}, INT glitches {s['imu2_board_int_glitches']}")
+    if s["imu_gaps"] or s["bad_frames"] or s["uart_dropped_bytes"] or s.get("imu2_gaps"):
         print("  warning: the log has gaps or lost frames")
     if s["mag_rate_hz"] > 110:
         print("  warning: magnetometer above 100 Hz: duplicate samples?")
@@ -489,6 +565,20 @@ def decode(path, quiet=False, cal_path=None, out_dir=None):
             for t, pr, tc in zip(log["t_baro"], log["pressure"], log["baro_temp"]):
                 f.write(f"{t - t0},{pr:.3f},{tc:.3f}\n")
         outputs.append(f"{stem.name}_baro.csv")
+    if len(log["t_imu2"]):
+        with open(f"{stem}_imu2.csv", "w") as f:
+            f.write("t_us,ax_mps2,ay_mps2,az_mps2,gx_rps,gy_rps,gz_rps,temp_c\n")
+            for t, a, g, tc in zip(log["t_imu2"], log["accel2"], log["gyro2"], log["temp2"]):
+                f.write(f"{t - t0},{a[0]:.6g},{a[1]:.6g},{a[2]:.6g},{g[0]:.6g},{g[1]:.6g},{g[2]:.6g},{tc:.3f}\n")
+        outputs.append(f"{stem.name}_imu2.csv")
+    if len(log["t_mag2"]):
+        with open(f"{stem}_mag2.csv", "w") as f:
+            f.write("t_us,mx_uT,my_uT,mz_uT,overrun\n")
+            for t, m, ovr in zip(log["t_mag2"], log["mag2"], log["mag2_overrun"]):
+                f.write(f"{t - t0},{m[0]:.6g},{m[1]:.6g},{m[2]:.6g},{int(ovr)}\n")
+        outputs.append(f"{stem.name}_mag2.csv")
+    if log["info2"] is not None:
+        meta["imu2"] = log["info2"].as_dict()
     if len(log["att"]):
         outputs += write_attitude(log["att"], stem, t0)
     if len(log["alt"]):
@@ -763,6 +853,109 @@ def accel_live(args):
             link.close()
     print(f"recorded {path.relative_to(ROOT)}")
     return poses, path.name
+
+
+# ---------------------------------------------------------------------------------------------
+# Mounting: chip axes -> body axes (FRD), measured from three still poses
+
+
+def axis_name(v):
+    """'+X', '-Y', ... for a unit vector along a chip axis."""
+    i = int(np.argmax(np.abs(v)))
+    return ("+" if v[i] > 0 else "-") + "XYZ"[i]
+
+
+def mount_from_poses(level, nose_up, right_down):
+    """Chip-to-body rotation from mean specific force (chip axes) with the board level, nose
+    raised, and right side lowered. At rest the specific force points up; raising the nose tips
+    up toward +forward, lowering the right side tips it toward -right. Returns the fitted
+    rotation, the nearest axis-aligned one, the angle between them (deg), and how far the
+    measured forward and right axes are from perpendicular (deg)."""
+    u = np.asarray(level, float) / np.linalg.norm(level)
+
+    def horizontal(v):
+        v = np.asarray(v, float) / np.linalg.norm(v)
+        h = v - (v @ u) * u
+        n = np.linalg.norm(h)
+        if n < np.sin(np.radians(15)):
+            raise ValueError("a tilted pose is less than 15 deg from level: tilt the board further")
+        return h / n
+
+    f = horizontal(nose_up)
+    r = -horizontal(right_down)
+    skew = abs(90.0 - np.degrees(np.arccos(np.clip(f @ r, -1, 1))))
+    if skew > 30:
+        raise ValueError(f"the two tilts are {90 - skew:.0f} deg apart, not ~90: nose up, then right side down")
+    y = r - (r @ f) * f
+    y /= np.linalg.norm(y)
+    R = np.array([f, y, np.cross(f, y)])  # rows: forward, right, down in chip axes
+    S = np.zeros((3, 3))
+    for i in range(3):
+        j = int(np.argmax(np.abs(R[i])))
+        S[i, j] = np.sign(R[i, j])
+    if sorted(np.argmax(np.abs(S), axis=1)) != [0, 1, 2] or round(np.linalg.det(S)) != 1:
+        raise ValueError("the mounting is not close to axis-aligned")
+    angle = float(np.degrees(np.arccos(np.clip((np.trace(R @ S.T) - 1) / 2, -1, 1))))
+    return R, S, angle, skew
+
+
+def describe_mount(S):
+    return (f"forward (body x) is chip {axis_name(S[0])}, right (body y) is chip {axis_name(S[1])}, "
+            f"down (body z) is chip {axis_name(S[2])}")
+
+
+def mount_poses(accel, gyro, rate_hz):
+    """The level, nose-up and right-down poses of a mounting recording, in that order."""
+    poses = still_segments(accel, gyro, rate_hz)
+    if not poses:
+        raise ValueError("no still stretch of 2 s or more")
+    level = poses[0]
+
+    def tilt(p):
+        return np.degrees(np.arccos(np.clip(p @ level / np.linalg.norm(p) / np.linalg.norm(level), -1, 1)))
+
+    tilted = [p for p in poses[1:] if tilt(p) > 15]
+    if len(tilted) < 2:
+        raise ValueError(f"found {len(tilted)} tilted pose(s); need nose up, then right side down")
+    nose = tilted[0]
+    hn = nose - (nose @ level) * level / (level @ level)
+    for p in tilted[1:]:
+        hp = p - (p @ level) * level / (level @ level)
+        if abs(hp @ hn) / np.linalg.norm(hp) / np.linalg.norm(hn) < np.cos(np.radians(45)):
+            return level, nose, p
+    raise ValueError("no second tilt about the other axis; nose up, then right side down")
+
+
+def cal_mount(args):
+    log = read_log(args.log)
+    sensors = [("ICM-20948", CAL_JSON, log["accel"], log["gyro"], log["info"].rate_hz)]
+    if log["info2"] is not None and len(log["accel2"]):
+        sensors.append(("LSM6DSOX", CAL2_JSON, log["accel2"], log["gyro2"], log["info2"].rate_hz))
+    results = {}
+    for name, path, accel, gyro, rate in sensors:
+        try:
+            level, nose, right = mount_poses(accel, gyro, rate)
+            R, S, angle, skew = mount_from_poses(level, nose, right)
+        except ValueError as e:
+            sys.exit(f"{name}: {e}")
+        results[name] = R
+        print(f"{name}: {describe_mount(S)}")
+        print(f"  fitted mounting is {angle:.1f} deg from that (board and chip tilt); tilts {skew:.1f} deg from square")
+        data = json.loads(path.read_text()) if path.exists() else {"imu": name}
+        data["mount"] = {
+            "chip_to_body": S.astype(int).tolist(),
+            "note": f"{describe_mount(S)}. Measured with cal mount ({Path(args.log).name}, {dt.date.today().isoformat()}).",
+            "fitted": R.round(4).tolist(),
+        }
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(data, indent=2) + "\n")
+        print(f"  saved {path.relative_to(ROOT)}")
+    if len(results) == 2:
+        A, B = results.values()
+        rel = np.degrees(np.arccos(np.clip((np.trace(A @ B.T) - 1) / 2, -1, 1)))
+        print(f"the two fitted mountings differ by {rel:.1f} deg (how far the chips sit from parallel)")
+    write_header(json.loads(CAL_JSON.read_text()))
+    print(f"wrote {CAL_HEADER.relative_to(ROOT)}; rebuild and flash to use the ICM-20948 mounting")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1204,8 +1397,8 @@ def main():
     r.add_argument("-o", "--out", help="output .bin path (default: logs/log_<time>.bin)")
     d = sub.add_parser("decode", help="decode a .bin log to CSV")
     d.add_argument("log", nargs="+")
-    c = sub.add_parser("cal", help="calibrate the accelerometer or magnetometer")
-    c.add_argument("sensor", choices=["accel", "mag"])
+    c = sub.add_parser("cal", help="calibrate the accelerometer or magnetometer, or measure the mounting")
+    c.add_argument("sensor", choices=["accel", "mag", "mount"])
     c.add_argument("--log", help="fit from this recording instead of recording now")
     c.add_argument("-s", "--seconds", type=float, default=90, help="mag: longest recording (default 90)")
     h = sub.add_parser("header", help="regenerate src/calibration_data.hpp from the JSON")
@@ -1224,7 +1417,9 @@ def main():
         for p in args.log:
             decode(p)
     elif args.cmd == "cal":
-        (cal_accel if args.sensor == "accel" else cal_mag)(args)
+        if args.sensor == "mount" and not args.log:
+            sys.exit("cal mount fits a recording: record one first (see README), then pass --log")
+        {"accel": cal_accel, "mag": cal_mag, "mount": cal_mount}[args.sensor](args)
     elif args.cmd == "view":
         cmd_view(args)
     elif args.cmd == "header":

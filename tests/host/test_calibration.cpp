@@ -54,9 +54,8 @@ TEST_CASE("the generated mounting rotation is a proper rotation") {
                       r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0]) +
                       r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
     CHECK(det == Approx(1.0f));  // not a reflection
-    // This board: forward is chip -Y, right chip +X, down chip +Z.
-    CHECK(cal::rotate(r, {0.0f, -1.0f, 0.0f}) == Vec3{1.0f, 0.0f, 0.0f});
-    CHECK(cal::rotate(r, {0.0f, 0.0f, 1.0f}) == Vec3{0.0f, 0.0f, 1.0f});
+    // Which axes it maps is the board's business (measured with cal mount); the Python tests
+    // check the header against calibration/icm20948.json.
 }
 
 TEST_CASE("the generated calibration is plausible") {

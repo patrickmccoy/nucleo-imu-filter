@@ -71,7 +71,7 @@ def test_decoder_handles_byte_by_byte_input(imu):
 def test_golden_log_decodes(imu, golden):
     log = imu.read_log(golden)
     info = log["info"]
-    assert info.version == 6 and info.version in imu.PROTOCOL_VERSIONS
+    assert info.version == 7 and info.version in imu.PROTOCOL_VERSIONS
     assert info.imu_id == 1 and info.baro_id == 1 and info.gyro_bias_valid
     assert info.rate_hz == pytest.approx(562.5)
     assert info.accel_scale == pytest.approx(9.80665 / 8192)
@@ -98,7 +98,19 @@ def test_golden_log_decodes(imu, golden):
 
     assert log["stats"][0][1] == 562
     assert log["texts"] == ["hello from the board"]
-    assert log["frames"] == 11  # Info, 4 IMU, Mag, Baro, Attitude, Altitude, Stats, Text
+    assert log["frames"] == 16  # Info, 4 IMU, Mag, Baro, Attitude, Altitude, Stats, Info2, 2 Imu2, Mag2, Stats2, Text
+
+    # The second IMU, converted with Info2's scales, in its chip axes.
+    i2 = log["info2"]
+    assert i2.as_dict()["imu"] == "LSM6DSOX" and i2.as_dict()["mag"] == "LIS3MDL"
+    assert i2.rate_hz == pytest.approx(416) and i2.gyro_bias == pytest.approx([0, 0.004, 0])
+    assert len(log["t_imu2"]) == 2
+    assert log["accel2"][0, 2] == pytest.approx(8197 * 0.122e-3 * 9.80665, rel=1e-6)
+    assert log["temp2"][0] == pytest.approx(23.0)
+    assert log["gyro2"][1, 1] == pytest.approx(-17.5e-3 * np.pi / 180, rel=1e-6)
+    assert log["mag2"][0] == pytest.approx([684 * 100 / 6842, -100.0, 0.0], rel=1e-5)
+    assert log["mag2_overrun"][0]
+    assert list(log["stats2"][0][1:]) == [405, 79, 1, 2, 0, 3]
     assert log["bad_frames"] == 1
 
 
@@ -111,13 +123,16 @@ def test_decode_writes_csvs(imu, golden, tmp_path):
     cal_path.write_text(json.dumps(cal))
     imu.decode(golden, quiet=True, cal_path=cal_path, out_dir=tmp_path)
     names = {p.name for p in tmp_path.iterdir()}
-    for suffix in ["_imu.csv", "_mag.csv", "_baro.csv", "_board_mekf.csv", "_board_alt.csv",
+    for suffix in ["_imu.csv", "_mag.csv", "_baro.csv", "_imu2.csv", "_mag2.csv", "_board_mekf.csv", "_board_alt.csv",
                    "_imu_cal.csv", "_mag_cal.csv", ".json"]:
         assert f"golden_log{suffix}" in names
     imu_csv = np.genfromtxt(tmp_path / "golden_log_imu.csv", delimiter=",", names=True)
     assert len(imu_csv) == 4
     meta = json.loads((tmp_path / "golden_log.json").read_text())
-    assert meta["protocol_version"] == 6
+    assert meta["protocol_version"] == 7
+    assert meta["imu2"]["imu"] == "LSM6DSOX"
+    summary = meta["summary"]
+    assert summary["imu2_samples"] == 2 and summary["imu2_board_bus_errors"] == 2
     assert meta["baro"] == "BMP388"
     # Calibrated IMU: the board's gyro bias removed, then rotated (gyro chip (x, -1, 2) counts).
     imu_cal = np.genfromtxt(tmp_path / "golden_log_imu_cal.csv", delimiter=",", names=True)
@@ -219,3 +234,70 @@ def test_header_without_calibration(imu, tmp_path, monkeypatch):
     assert "inline constexpr AccelCalibration kAccel{};" in text
     assert "inline constexpr MagCalibration kMag{};" in text
     assert "Vec3{1.0f, 0.0f, 0.0f}" in text  # identity mounting
+
+
+# --- mounting -----------------------------------------------------------------------------
+
+def rot(axis, deg):
+    a = np.radians(deg)
+    c, s_ = np.cos(a), np.sin(a)
+    return {"x": np.array([[1, 0, 0], [0, c, -s_], [0, s_, c]]),
+            "y": np.array([[c, 0, s_], [0, 1, 0], [-s_, 0, c]]),
+            "z": np.array([[c, -s_, 0], [s_, c, 0], [0, 0, 1]])}[axis]
+
+
+def poses_for(chip_to_body, tilt=np.eye(3)):
+    """Specific force in chip axes for level, nose up 40 deg, right side down 35 deg."""
+    up_n = np.array([0.0, 0.0, -9.80665])  # NED: specific force at rest points up
+    out = []
+    for q in [np.eye(3), rot("y", 40), rot("x", 35)]:  # body -> NED: pitch up, roll right
+        f_body = (q @ tilt).T @ up_n
+        out.append(chip_to_body.T @ f_body)
+    return out
+
+
+@pytest.mark.parametrize("S", [
+    np.eye(3),
+    np.array([[0, -1, 0], [-1, 0, 0], [0, 0, -1]]),  # this breakout now: forward -Y, right -X, down -Z
+    np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1]]),   # LSM6DSOX: forward +X, Z up
+    np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]]),    # phase 1-2 ICM-20948
+])
+def test_mount_from_poses_recovers_the_mounting(imu, S):
+    R, S_fit, angle, skew = imu.mount_from_poses(*poses_for(S))
+    assert np.array_equal(S_fit, S)
+    assert angle < 1e-6 and skew < 1e-6
+
+
+def test_mount_from_poses_with_a_small_tilt(imu):
+    S = np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1]])
+    tilt = rot("x", 2.0) @ rot("y", -1.5)  # the board sits slightly off level
+    R, S_fit, angle, skew = imu.mount_from_poses(*poses_for(S, tilt))
+    assert np.array_equal(S_fit, S)
+    assert angle < 3.0
+    assert imu.describe_mount(S_fit) == ("forward (body x) is chip +X, right (body y) is chip -Y, "
+                                         "down (body z) is chip -Z")
+
+
+def test_mount_from_poses_rejects_bad_poses(imu):
+    level, nose, right = poses_for(np.eye(3))
+    with pytest.raises(ValueError, match="15 deg"):
+        imu.mount_from_poses(level, level * 1.001, right)
+    with pytest.raises(ValueError, match="apart"):
+        imu.mount_from_poses(level, nose, nose)
+
+
+def test_mount_poses_finds_the_sequence_in_a_recording(imu):
+    S = np.array([[0, -1, 0], [-1, 0, 0], [0, 0, -1]])
+    level, nose, right = poses_for(S)
+    rate = 400
+    rng = np.random.default_rng(4)
+    seq = [level, nose, level, right, level]
+    parts_a, parts_g = [], []
+    for p in seq:  # 3 s still, then 1 s of moving to the next pose
+        parts_a += [np.tile(p, (rate * 3, 1)) + rng.normal(0, 0.01, (rate * 3, 3)), p + rng.normal(0, 2.0, (rate, 3))]
+        parts_g += [rng.normal(0, 0.002, (rate * 3, 3)), rng.normal(0, 0.5, (rate, 3))]
+    accel, gyro = np.vstack(parts_a), np.vstack(parts_g)
+    lv, nu, rd = imu.mount_poses(accel, gyro, rate)
+    assert nu == pytest.approx(nose, abs=0.01) and rd == pytest.approx(right, abs=0.01)
+    with pytest.raises(ValueError):
+        imu.mount_poses(accel[: rate * 10], gyro[: rate * 10], rate)  # no right-down pose
