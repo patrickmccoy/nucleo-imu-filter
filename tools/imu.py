@@ -679,6 +679,9 @@ AXES = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"]
 STILL_ACCEL_STD = 0.06  # m/s^2, per axis
 STILL_GYRO_STD = np.radians(0.5)  # rad/s, per axis
 POSE_SECONDS = 2.0
+MOUNT_ACCEL_STD = 0.3  # m/s^2: hand-held poses for cal mount
+MOUNT_GYRO_STD = np.radians(4.0)
+MOUNT_POSE_SECONDS = 1.5
 
 
 def up_axis(a):
@@ -731,23 +734,34 @@ def accel_report(poses, b, s, res):
     return rms
 
 
-def still_segments(accel, gyro, rate_hz):
-    """Finds still stretches of at least POSE_SECONDS in a recording; returns their mean accel."""
+def still_segments(accel, gyro, rate_hz, accel_std=STILL_ACCEL_STD, gyro_std=STILL_GYRO_STD,
+                   seconds=POSE_SECONDS, robust=False):
+    """Finds still stretches of at least `seconds` in a recording; returns their mean accel.
+
+    robust: spread from the median absolute deviation and the pose from the median, so a few
+    corrupt samples neither break a still stretch nor shift its pose."""
     win = int(rate_hz * 0.5)
     n = len(accel) // win
+
+    def spread(x):
+        if robust:
+            return (1.4826 * np.median(np.abs(x - np.median(x, axis=0)), axis=0)).max()
+        return x.std(axis=0).max()
+
     still = []
     for k in range(n):
         a, g = accel[k * win : (k + 1) * win], gyro[k * win : (k + 1) * win]
-        still.append(a.std(axis=0).max() < STILL_ACCEL_STD and g.std(axis=0).max() < STILL_GYRO_STD)
+        still.append(spread(a) < accel_std and spread(g) < gyro_std)
     poses, k = [], 0
-    need = int(POSE_SECONDS / 0.5)
+    need = int(seconds / 0.5)
     while k < n:
         if still[k]:
             j = k
             while j < n and still[j]:
                 j += 1
             if j - k >= need:
-                m = accel[k * win : j * win].mean(axis=0)
+                seg = accel[k * win : j * win]
+                m = np.median(seg, axis=0) if robust else seg.mean(axis=0)
                 if not poses or np.degrees(np.arccos(np.clip(np.dot(m, poses[-1]) / np.linalg.norm(m) / np.linalg.norm(poses[-1]), -1, 1))) > 10:
                     poses.append(m)
             k = j
@@ -905,10 +919,14 @@ def describe_mount(S):
 
 
 def mount_poses(accel, gyro, rate_hz):
-    """The level, nose-up and right-down poses of a mounting recording, in that order."""
-    poses = still_segments(accel, gyro, rate_hz)
+    """The level, nose-up and right-down poses of a mounting recording, in that order.
+
+    The tilts are held by hand, so "still" is looser than for accel calibration: the pose only
+    needs gravity's direction to within a degree or so, and the result is snapped to the axes."""
+    poses = still_segments(accel, gyro, rate_hz, accel_std=MOUNT_ACCEL_STD, gyro_std=MOUNT_GYRO_STD,
+                           seconds=MOUNT_POSE_SECONDS, robust=True)
     if not poses:
-        raise ValueError("no still stretch of 2 s or more")
+        raise ValueError("no still stretch of 1.5 s or more")
     level = poses[0]
 
     def tilt(p):
@@ -938,7 +956,7 @@ def cal_mount(args):
             R, S, angle, skew = mount_from_poses(level, nose, right)
         except ValueError as e:
             sys.exit(f"{name}: {e}")
-        results[name] = R
+        results[name] = (R, S)
         print(f"{name}: {describe_mount(S)}")
         print(f"  fitted mounting is {angle:.1f} deg from that (board and chip tilt); tilts {skew:.1f} deg from square")
         data = json.loads(path.read_text()) if path.exists() else {"imu": name}
@@ -951,9 +969,12 @@ def cal_mount(args):
         path.write_text(json.dumps(data, indent=2) + "\n")
         print(f"  saved {path.relative_to(ROOT)}")
     if len(results) == 2:
-        A, B = results.values()
-        rel = np.degrees(np.arccos(np.clip((np.trace(A @ B.T) - 1) / 2, -1, 1)))
-        print(f"the two fitted mountings differ by {rel:.1f} deg (how far the chips sit from parallel)")
+        (Ra, Sa), (Rb, Sb) = results.values()
+        # Each fitted mounting's tilt away from its axis-aligned one, in the body frame; the angle
+        # between the two tilts is how far the chips sit from square with each other.
+        Qa, Qb = Ra @ Sa.T, Rb @ Sb.T
+        rel = np.degrees(np.arccos(np.clip((np.trace(Qa @ Qb.T) - 1) / 2, -1, 1)))
+        print(f"once their axes are mapped, the two chips sit {rel:.1f} deg from parallel")
     write_header(json.loads(CAL_JSON.read_text()))
     print(f"wrote {CAL_HEADER.relative_to(ROOT)}; rebuild and flash to use the ICM-20948 mounting")
 

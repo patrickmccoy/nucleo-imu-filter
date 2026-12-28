@@ -54,16 +54,33 @@
         0
       ],
       [
-        1,
+        -1,
         0,
         0
       ],
       [
         0,
         0,
-        1
+        -1
       ]
     ],
-    "note": "body = chip_to_body * chip. Breakout mounted upside down; forward (body x) is chip -Y, right (body y) is chip +X, down (body z) is chip +Z. Ribbon cable to the Nucleo leaves at the rear."
+    "note": "forward (body x) is chip -Y, right (body y) is chip -X, down (body z) is chip -Z. Measured with cal mount (mount.bin, 2026-12-28).",
+    "fitted": [
+      [
+        0.0079,
+        -0.9996,
+        -0.0263
+      ],
+      [
+        -0.9994,
+        -0.007,
+        -0.0345
+      ],
+      [
+        0.0343,
+        0.0266,
+        -0.9991
+      ]
+    ]
   }
 }

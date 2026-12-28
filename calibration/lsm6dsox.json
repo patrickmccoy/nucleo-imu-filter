@@ -1,0 +1,40 @@
+{
+  "imu": "LSM6DSOX",
+  "mount": {
+    "chip_to_body": [
+      [
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        -1,
+        0
+      ],
+      [
+        0,
+        0,
+        -1
+      ]
+    ],
+    "note": "forward (body x) is chip +X, right (body y) is chip -Y, down (body z) is chip -Z. Measured with cal mount (mount.bin, 2026-12-28).",
+    "fitted": [
+      [
+        0.9999,
+        -0.0091,
+        0.0089
+      ],
+      [
+        -0.0091,
+        -0.9999,
+        -0.0081
+      ],
+      [
+        0.009,
+        0.008,
+        -0.9999
+      ]
+    ]
+  }
+}

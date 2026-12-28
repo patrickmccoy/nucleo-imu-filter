@@ -301,3 +301,25 @@ def test_mount_poses_finds_the_sequence_in_a_recording(imu):
     assert nu == pytest.approx(nose, abs=0.01) and rd == pytest.approx(right, abs=0.01)
     with pytest.raises(ValueError):
         imu.mount_poses(accel[: rate * 10], gyro[: rate * 10], rate)  # no right-down pose
+
+
+def test_mount_poses_accepts_hand_held_poses_with_corrupt_samples(imu):
+    # Held by hand: the gyro wobbles by ~2 deg/s and the accel by ~0.1 m/s^2, too much for the
+    # accel calibration's still test; and a few samples are corrupt (a byte read as zero), as from
+    # a marginal I2C contact. The poses must still come out right.
+    S = np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1]])
+    level, nose, right = poses_for(S)
+    rate = 500
+    rng = np.random.default_rng(7)
+    parts_a, parts_g = [], []
+    for p in [level, nose, level, right, level]:
+        parts_a += [np.tile(p, (rate * 3, 1)) + rng.normal(0, 0.1, (rate * 3, 3)), p + rng.normal(0, 2.0, (rate, 3))]
+        parts_g += [rng.normal(0, np.radians(2.0), (rate * 3, 3)), rng.normal(0, 0.5, (rate, 3))]
+    accel, gyro = np.vstack(parts_a), np.vstack(parts_g)
+    bad = rng.choice(len(accel), 60, replace=False)
+    accel[bad, 1] = 0.0
+    assert imu.still_segments(accel, gyro, rate) == []  # the accel calibration's test: nothing still
+    lv, nu, rd = imu.mount_poses(accel, gyro, rate)
+    assert nu == pytest.approx(nose, abs=0.05) and rd == pytest.approx(right, abs=0.05)
+    _, snapped, _, _ = imu.mount_from_poses(lv, nu, rd)
+    assert np.array_equal(snapped, S)

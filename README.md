@@ -221,7 +221,8 @@ uv run tools/imu.py record -s 40 -o logs/mount.bin   # level 5 s, nose up 5 s, l
 uv run tools/imu.py cal mount --log logs/mount.bin   # both IMUs; writes the mountings and the header
 ```
 
-Tilt 30–60° each time and hold still. It finds the still stretches, works out each chip's forward,
+Tilt 30–60° each time and hold it as steadily as you can by hand (a wobble of a few degrees per
+second is fine). It finds the still stretches, works out each chip's forward,
 right and down axes from gravity, and saves the nearest axis-aligned rotation (to
 `calibration/icm20948.json`, and `calibration/lsm6dsox.json` for the second IMU). After editing a
 mounting by hand, run `uv run tools/imu.py header` and rebuild. The recordings they make stay in `logs/`, and

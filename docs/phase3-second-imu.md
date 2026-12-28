@@ -1,7 +1,7 @@
 # Phase 3: second IMU (LSM6DSOX + LIS3MDL)
 
-**Status: in progress.** Steps 1–3 of the plan are done: wired, both drivers running, both IMUs
-logged together. The mountings are measured next (step 4).
+**Status: in progress.** Steps 1–4 of the plan are done: wired, both drivers running, both IMUs
+logged together, mountings measured. Calibration is next (step 5).
 
 In a 60 s log with everything running, nothing is missed and the bus has no errors: the ICM-20948
 at 561 Hz (samples 1777–1785 µs apart), the LSM6DSOX at 404 Hz (2467–2480 µs), the LIS3MDL at
@@ -85,6 +85,28 @@ The ICM-20948's FSYNC pin went back to GND during the same rework (it was left f
   SA1 high: the chip now answers only at 0x1E, with no errors. The driver still follows the
   address, for a board without the fix.
 
+## Mountings
+
+Measured with `cal mount` from one recording (level, nose up about 37°, level, right side down
+about 38°, level), held by hand:
+
+| Chip | Forward | Right | Down | Fitted mounting off the axes |
+| --- | --- | --- | --- | --- |
+| ICM-20948 | −Y | −X | −Z | 2.5° |
+| LSM6DSOX | +X | −Y | −Z | 0.9° |
+
+Both chips now face up, but they are not parallel: the ICM-20948 is turned 90° from the
+LSM6DSOX, its −Y axis forward rather than its +X. Once their axes are mapped, the two sit 2.7°
+from parallel, about what a hand-placed breakout on a breadboard gives. The firmware uses the
+axis-aligned mountings; the fitted ones are kept in the calibration files.
+
+The same recording showed a **marginal connection at the ICM-20948**: while the board was
+handled, it had 1,985 bus errors and 75 corrupt samples (a byte read as zero), while the
+LSM6DSOX and BMP388 on the same wires had none, and at rest it was clean again. The fault is
+between the shared bus and the ICM-20948's own pins (a solder joint from the rework, or its header
+in the breadboard). `cal mount` reads a pose from the median of each still stretch, so those
+samples did not shift it.
+
 ## Plan
 
 1. **Wire and scan.** Done: both chips answer at their addresses in the boot scan.
@@ -93,9 +115,9 @@ The ICM-20948's FSYNC pin went back to GND during the same rework (it was left f
    timestamps, error counters and health line, like the ICM-20948.
 3. **Logging.** Done: log format 7 adds Imu2, Mag2, Info2 and Stats2 frames (older logs still
    decode); `decode` writes `_imu2.csv` and `_mag2.csv` in the chip's axes.
-4. **Mountings, measured.** `cal mount` on one recording (level, nose up, right side down) gives
-   each chip's forward, right and down axes from gravity, for both IMUs at once. The two fitted
-   rotations agreeing to within a few degrees checks it.
+4. **Mountings, measured.** Done: `cal mount` on one recording (level, nose up, right side down)
+   gives each chip's forward, right and down axes from gravity, for both IMUs at once (see
+   [Mountings](#mountings)).
 5. **Calibration.** Boot gyro bias, the six-position accelerometer calibration and the magnetometer
    ellipsoid fit for the new sensors, with a `--sensor` option on `cal` and one calibration file per
    sensor. Both magnetometers share the breadboard's iron, so both are calibrated in place.
