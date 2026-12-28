@@ -772,6 +772,11 @@ def accel_live(args):
 def fit_ellipsoid(m):
     """General ellipsoid fit. Returns hard iron h, soft iron A (symmetric) and field radius R so
     that |A (m - h)| ~= R for every sample."""
+    # Samples from a flat turn lie near a plane: the fit is then undetermined and can return
+    # anything, depending on the numpy build. Require spread in every direction.
+    w_cov = np.linalg.eigvalsh(np.cov(m.T))
+    if w_cov[0] < 1e-2 * w_cov[-1]:
+        raise ValueError("samples lie close to a plane: rotate the board through more orientations")
     x, y, z = m[:, 0], m[:, 1], m[:, 2]
     D = np.column_stack([x * x, y * y, z * z, 2 * x * y, 2 * x * z, 2 * y * z, 2 * x, 2 * y, 2 * z])
     v, *_ = np.linalg.lstsq(D, np.ones(len(m)), rcond=None)

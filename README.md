@@ -207,6 +207,43 @@ interrupt. The frame format (COBS + CRC-16, raw counts) is in `src/log_protocol.
 `log off`: it keeps renewing a 2 s `log on 2` lease and lets the board end the stream itself. Typed
 by hand, use `log on SECONDS`. An ST-LINK firmware upgrade (ST's STSW-LINK007) is expected to fix it.
 
+## Tests
+
+The parts that don't need the board are tested on the Mac (and in CI):
+
+```sh
+cmake -S tests/host -B build/tests && cmake --build build/tests && ctest --test-dir build/tests
+uv run --with pytest --with numpy --with pyserial pytest tests/python
+tools/ci/host_coverage.sh                  # line coverage of src/ (Clang), fails below 95 %
+```
+
+- **`tests/host`** (Catch2, host compiler, the firmware's warnings as errors):
+  - **Log framing:** CRC-16 check value, COBS round trips at every payload length, oversize and
+    corrupted frames, payload byte order.
+  - **Calibration:** the accel and mag models, the generated mounting rotation, and boot gyro bias
+    (still, moving and large-offset windows).
+  - **Drivers:** the ICM-20948 and BMP388 drivers against register-level models of the chips on a
+    simulated I2C bus (`tests/host/fakes`): the init sequence and register values, every error
+    path (including a failed transfer at each step of init), the burst-read parsing, the
+    magnetometer's axis mapping and new-sample detection, and the BMP388 compensation, checked with
+    calibration words chosen so the datasheet formulas give exact values. FreeRTOS is a stub.
+  - Options: `-DHOST_TESTS_SANITIZE=ON` (ASan and UBSan), `-DHOST_TESTS_COVERAGE=ON`.
+- **`tests/data/golden_log.bin`:** one frame of every type with known values, written by the C++
+  encoder (`UPDATE_GOLDEN=1 build/tests/host_tests` after a protocol change) and decoded by the
+  Python tests, so the firmware and `tools/imu.py` stay in step.
+- **`tests/python`** (pytest): `tools/imu.py`'s decoder on the golden log, CSV output and the
+  body-frame rotation, older payload versions, the timestamp wrap, the accel and ellipsoid fits on
+  synthetic data with known answers, and that `src/calibration_data.hpp` is exactly what the tool
+  generates from `calibration/icm20948.json`.
+
+What stays untested off the board: the BSP (registers, DMA, interrupts), the FreeRTOS tasks and the
+serial link. Those are checked on the hardware.
+
+**CI** (`.github/workflows/ci.yml`, on pushes to `main` and on pull requests): the host tests with
+GCC and Clang, again under ASan and UBSan, coverage (report in the job summary, HTML as an
+artifact), the Python tests, and Debug and Release firmware builds with Ubuntu's Arm GCC (the
+`.elf`, `.hex`, `.bin` and `.map` are kept as artifacts).
+
 ## Debug
 
 ```sh
@@ -233,6 +270,9 @@ and heap exhaustion print a message on the serial port, turn LD2 on and stop at 
 | `tools/viewer/` | The live 3D attitude page served by `imu.py view` |
 | `tools/bench.py` | Filter benchmarks on the reference logs; writes `docs/filter-results.md` (attitude) and `docs/altitude-results.md` (altitude) |
 | `data/reference/` | Reference recordings and the calibration they were made with |
+| `tests/` | Host tests (`host/`, with simulated chips in `host/fakes/`), Python tests (`python/`), the golden log (`data/`) |
+| `tools/ci/` | `host_coverage.sh`: coverage of the host tests |
+| `.github/workflows/ci.yml` | CI: host tests, sanitizers, coverage, Python tests, firmware builds |
 | `tools/prep_image.py` | Rotates, shrinks and strips metadata from photos for `docs/img` |
 | `docs/` | Filter results and their plots, hardware build notes and photos |
 | `third_party/` | Submodules: FreeRTOS-Kernel V11.3.3, ST `cmsis_device_f4` v2.6.12, `cmsis_core`, `imu-fusion` |

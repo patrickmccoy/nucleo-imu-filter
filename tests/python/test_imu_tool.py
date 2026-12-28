@@ -1,0 +1,221 @@
+"""tools/imu.py: frame decoding (against the firmware encoder's golden file), log decoding,
+the calibration fits and the generated calibration header."""
+import json
+import struct
+
+import numpy as np
+import pytest
+
+from conftest import ROOT
+
+
+# --- framing -------------------------------------------------------------------------------
+
+def cobs_encode(raw: bytes) -> bytes:
+    out, block = bytearray(), bytearray()
+    for b in raw:
+        if b == 0:
+            out += bytes([len(block) + 1]) + block
+            block.clear()
+        else:
+            block.append(b)
+            if len(block) == 254:
+                out += bytes([255]) + block
+                block.clear()
+    out += bytes([len(block) + 1]) + block
+    return bytes(out)
+
+
+def frame(imu, ftype, payload):
+    raw = bytes([ftype]) + payload
+    return cobs_encode(raw + struct.pack("<H", imu.crc16(raw))) + b"\x00"
+
+
+def test_crc16_check_value(imu):
+    assert imu.crc16(b"123456789") == 0x29B1
+    assert imu.crc16(b"") == 0xFFFF
+
+
+@pytest.mark.parametrize("raw", [b"", b"\x00", b"\x00\x00", b"\x11\x00\x22", bytes(range(1, 256)) * 2,
+                                 bytes(300), b"\xff" * 254])
+def test_cobs_round_trip(imu, raw):
+    enc = cobs_encode(raw)
+    assert 0 not in enc
+    assert imu.cobs_decode(enc) == raw
+
+
+def test_cobs_rejects_truncated(imu):
+    assert imu.cobs_decode(b"\x05\x01\x02") is None
+
+
+def test_decoder_skips_until_first_delimiter_then_resyncs(imu):
+    dec = imu.FrameDecoder()
+    good = frame(imu, imu.FT_TEXT, b"hi")
+    data = b"partial-junk" + b"\x00" + good + b"\x12\x34\x00" + good
+    got = list(dec.feed(data))
+    assert got == [(imu.FT_TEXT, b"hi"), (imu.FT_TEXT, b"hi")]
+    assert dec.bad == 1
+
+
+def test_decoder_handles_byte_by_byte_input(imu):
+    dec = imu.FrameDecoder()
+    data = b"\x00" + frame(imu, imu.FT_TEXT, b"one") + frame(imu, imu.FT_TEXT, b"\x00two\x00")
+    got = []
+    for b in data:
+        got += list(dec.feed(bytes([b])))
+    assert [p for _, p in got] == [b"one", b"\x00two\x00"]
+
+
+# --- the firmware's own frames (tests/data/golden_log.bin, written by tests/host) ----------
+
+def test_golden_log_decodes(imu, golden):
+    log = imu.read_log(golden)
+    info = log["info"]
+    assert info.version == 6 and info.version in imu.PROTOCOL_VERSIONS
+    assert info.imu_id == 1 and info.baro_id == 1 and info.gyro_bias_valid
+    assert info.rate_hz == pytest.approx(562.5)
+    assert info.accel_scale == pytest.approx(9.80665 / 8192)
+    assert info.gyro_bias == pytest.approx([0.001, -0.002, 0.003])
+
+    assert len(log["t_imu"]) == 4
+    assert np.allclose(log["accel"][:, 2], -9.80665, atol=1e-5)
+    assert list(log["t_imu"] - log["t_imu"][0]) == [0, 1778, 3556, 5334]
+    assert log["temp"][0] == pytest.approx(21 + 334 / 333.87, abs=1e-3)
+
+    assert log["mag"][0] == pytest.approx([15.0, -30.0, 45.0])
+    assert not log["mag_overflow"][0]
+    assert log["pressure"][0] == pytest.approx(83500.25)
+    assert log["baro_temp"][0] == pytest.approx(22.5)
+
+    att = log["att"][0]
+    assert att[1:5] == pytest.approx([1, 0, 0, 0])
+    assert imu.filter_name(att[11]) == "mekf"
+    assert att[12:15] == pytest.approx([0.0015, 0.0025, 0.0001])
+
+    alt = log["alt"][0]
+    assert alt[1:7] == pytest.approx([0.25, -0.01, 0.06, 0.3, 0.02, 0.003])
+    assert int(alt[7]) == 3  # initialized | at rest
+
+    assert log["stats"][0][1] == 562
+    assert log["texts"] == ["hello from the board"]
+    assert log["frames"] == 11  # Info, 4 IMU, Mag, Baro, Attitude, Altitude, Stats, Text
+    assert log["bad_frames"] == 1
+
+
+def test_decode_writes_csvs(imu, golden, tmp_path):
+    # Hard iron (5, 0, 0) and the identity soft iron; this board's mounting rotation.
+    cal = {"accel": {"bias_mps2": [0, 0, 0], "scale": [1, 1, 1]},
+           "mag": {"hard_iron_uT": [5, 0, 0], "soft_iron": np.eye(3).tolist()},
+           "mount": {"chip_to_body": [[0, -1, 0], [1, 0, 0], [0, 0, 1]], "note": "test"}}
+    cal_path = tmp_path / "cal.json"
+    cal_path.write_text(json.dumps(cal))
+    imu.decode(golden, quiet=True, cal_path=cal_path, out_dir=tmp_path)
+    names = {p.name for p in tmp_path.iterdir()}
+    for suffix in ["_imu.csv", "_mag.csv", "_baro.csv", "_board_mekf.csv", "_board_alt.csv",
+                   "_imu_cal.csv", "_mag_cal.csv", ".json"]:
+        assert f"golden_log{suffix}" in names
+    imu_csv = np.genfromtxt(tmp_path / "golden_log_imu.csv", delimiter=",", names=True)
+    assert len(imu_csv) == 4
+    meta = json.loads((tmp_path / "golden_log.json").read_text())
+    assert meta["protocol_version"] == 6
+    assert meta["baro"] == "BMP388"
+    # Calibrated IMU: the board's gyro bias removed, then rotated (gyro chip (x, -1, 2) counts).
+    imu_cal = np.genfromtxt(tmp_path / "golden_log_imu_cal.csv", delimiter=",", names=True)
+    assert imu_cal["az_mps2"] == pytest.approx(-9.80665, abs=1e-4)
+    # Calibrated and in the body frame: chip (15, -30, 45) - (5, 0, 0) -> body (30, 10, 45).
+    mag_cal = np.genfromtxt(tmp_path / "golden_log_mag_cal.csv", delimiter=",", names=True)
+    row = np.atleast_1d(mag_cal)[0]
+    assert [row[n] for n in mag_cal.dtype.names[1:4]] == pytest.approx([30, 10, 45])
+
+
+def test_older_payload_versions(imu):
+    att3 = imu.ATT3_FMT.pack(*([1] + [0.0] * 7 + [1, 0, 100, 1]))
+    assert len(imu.unpack_attitude(att3)) == imu.ATT_FIELDS
+    att2 = imu.ATT2_FMT.pack(*([1] + [0.0] * 7 + [1, 0, 100]))
+    assert imu.unpack_attitude(att2)[11] == 0
+    assert imu.unpack_attitude(b"\x00" * 5) is None
+    assert imu.unpack_stats(imu.STATS4_FMT.pack(*range(7)))[-2:] == (0, 0)
+    assert imu.unpack_stats(b"") is None
+
+
+def test_unwrap_us_handles_the_32_bit_wrap(imu):
+    t = np.array([2**32 - 2000, 2**32 - 222, 1556, 3334], dtype=np.int64)
+    u = imu.unwrap_us(t)
+    assert list(np.diff(u)) == [1778, 1778, 1778]
+
+
+# --- calibration fits ---------------------------------------------------------------------
+
+def test_fit_accel_recovers_bias_and_scale(imu):
+    rng = np.random.default_rng(1)
+    b_true = np.array([0.09, -0.19, 0.06])
+    s_true = np.array([0.998, 1.003, 0.975])
+    dirs = [np.array(d, float) for d in
+            [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1), (1, 1, 0), (0, 1, -1), (1, -1, 1)]]
+    poses = [imu.GRAVITY * d / np.linalg.norm(d) / s_true + b_true + rng.normal(0, 0.001, 3) for d in dirs]
+    b, s, res = imu.fit_accel(poses)
+    assert b == pytest.approx(b_true, abs=2e-3)
+    assert s == pytest.approx(s_true, abs=2e-4)
+    assert np.sqrt(np.mean(res**2)) < 0.003
+
+
+def test_up_axis(imu):
+    assert imu.up_axis(np.array([0.0, 0.0, -9.8]))[0] == "-Z"
+    axis, tilt = imu.up_axis(np.array([9.8 * np.cos(0.1), 9.8 * np.sin(0.1), 0.0]))
+    assert axis == "+X" and tilt == pytest.approx(np.degrees(0.1), abs=1e-6)
+
+
+def test_fit_ellipsoid_recovers_hard_and_soft_iron(imu):
+    rng = np.random.default_rng(2)
+    field = 48.0
+    u = rng.normal(size=(3000, 3))
+    u /= np.linalg.norm(u, axis=1)[:, None]
+    A_true = np.array([[1.10, 0.02, -0.12], [0.02, 0.98, -0.01], [-0.12, -0.01, 0.94]])
+    h_true = np.array([-32.8, -22.7, 35.5])
+    m = (np.linalg.solve(A_true, (field * u).T)).T + h_true + rng.normal(0, 0.2, (3000, 3))
+    h, A, R, radii = imu.fit_ellipsoid(m)
+    assert h == pytest.approx(h_true, abs=0.1)
+    n = np.linalg.norm((A @ (m - h).T).T, axis=1)
+    assert np.std(n) / np.mean(n) < 0.01
+    assert imu.coverage(m) == 26
+
+
+def test_fit_ellipsoid_rejects_a_plane(imu):
+    rng = np.random.default_rng(3)
+    a = rng.uniform(0, 2 * np.pi, 500)
+    m = np.column_stack([40 * np.cos(a), 40 * np.sin(a), rng.normal(0, 0.1, 500)])
+    with pytest.raises(ValueError, match="plane"):
+        imu.fit_ellipsoid(m)
+
+
+def test_coverage_of_a_flat_turn(imu):
+    a = np.linspace(0, 2 * np.pi, 400)
+    m = np.column_stack([40 * np.cos(a), 40 * np.sin(a), np.zeros_like(a)])
+    assert imu.coverage(m) == 8
+    assert imu.coverage(m[:5]) == 0
+
+
+# --- generated header ---------------------------------------------------------------------
+
+def test_fmt_float_literals(imu):
+    assert imu.fmt(52) == "52.0f"
+    assert imu.fmt(1e-05) == "1e-05f"
+    assert imu.fmt(-0.0884842) == "-0.0884842f"
+
+
+def test_committed_header_matches_the_calibration_json(imu, tmp_path, monkeypatch):
+    """src/calibration_data.hpp must be what tools/imu.py generates from calibration/icm20948.json."""
+    out = tmp_path / "calibration_data.hpp"
+    monkeypatch.setattr(imu, "CAL_HEADER", out)
+    imu.write_header(json.loads((ROOT / "calibration" / "icm20948.json").read_text()))
+    assert out.read_text() == (ROOT / "src" / "calibration_data.hpp").read_text()
+
+
+def test_header_without_calibration(imu, tmp_path, monkeypatch):
+    out = tmp_path / "calibration_data.hpp"
+    monkeypatch.setattr(imu, "CAL_HEADER", out)
+    imu.write_header({})
+    text = out.read_text()
+    assert "inline constexpr AccelCalibration kAccel{};" in text
+    assert "inline constexpr MagCalibration kMag{};" in text
+    assert "Vec3{1.0f, 0.0f, 0.0f}" in text  # identity mounting
