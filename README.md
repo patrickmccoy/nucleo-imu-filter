@@ -83,10 +83,12 @@ A clone of Adafruit's 9-DoF board, on the same SCL/SDA lines.
 | SDA | SDA (D14, PB9) |
 | INT1 (LSM6DSOX data-ready) | D6 (PB10, EXTI10), twisted with a ground wire |
 | INT2, INTM, DRDY, 3Vo | not connected |
+| ADM jumper (back) | closed: LIS3MDL at 0x1E |
 
-The LSM6DSOX answers at 0x6A. The LIS3MDL's address pin (SA1) floats on this clone, so it answers
-at 0x1C or 0x1E from one transfer to the next; the driver follows it and the `-- imu2` line says
-"LIS3MDL address changing" until SA1 is tied (see [phase 3](docs/phase3-second-imu.md)).
+The LSM6DSOX answers at 0x6A. The ADM jumper on the back is closed, which ties the LIS3MDL's
+address pin (SA1) high: 0x1E. This clone leaves SA1 floating otherwise, so the chip answers at
+0x1C or 0x1E from one transfer to the next; the driver copes (the `-- imu2` line then says
+"LIS3MDL address changing"), but loses samples (see [phase 3](docs/phase3-second-imu.md)).
 
 Each build phase keeps its own as-built wiring and photos: [phase 1](docs/phase1-prototype.md),
 [phase 2](docs/phase2-barometer.md), [phase 3](docs/phase3-second-imu.md) (this wiring).
@@ -104,7 +106,9 @@ fused yet, and it prints an `imu2` reading and a `-- imu2` health line once a se
 in a bus window: the ICM-20948 holds back its data-ready pulse while the bus carries traffic, even
 for another chip, which put up to 0.4 ms of error into its timestamps when the two IMUs read
 independently. The sensor task opens the window after its own transfers for each sample, and the
-second IMU's task, one priority above it, uses the rest of that period.
+second IMU's task, one priority above it, reads in what is left of that period: at once if a
+sample arrives while the window still has room for its transfers (0.45 ms, 0.75 ms with a LIS3MDL
+poll), otherwise when the next window opens.
 
 The BMP388 runs at 50 Hz (pressure oversampling x8, temperature x1, its IIR filter off) and is read
 on every 9th IMU sample, so each measurement is picked up at most 16 ms after it completes. Pressure

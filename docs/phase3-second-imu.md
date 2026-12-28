@@ -3,6 +3,10 @@
 **Status: in progress.** Steps 1–3 of the plan are done: wired, both drivers running, both IMUs
 logged together. The mountings are measured next (step 4).
 
+In a 60 s log with everything running, nothing is missed and the bus has no errors: the ICM-20948
+at 561 Hz (samples 1777–1785 µs apart), the LSM6DSOX at 404 Hz (2467–2480 µs), the LIS3MDL at
+78 Hz and the BMP388 at 49 Hz.
+
 Phase 3 adds a second 9-DoF sensor set to the [phase 2](phase2-barometer.md) breadboard: an
 LSM6DSOX accelerometer and gyro and an LIS3MDL magnetometer on one breakout. It joins the same I2C
 bus as the ICM-20948 and the BMP388. The first goal is to measure the two IMUs against each other;
@@ -40,7 +44,10 @@ the silkscreen.
 | SCL | SCL (D15, PB8) |
 | SDA | SDA (D14, PB9) |
 | INT1 (LSM6DSOX data-ready) | D6 (PB10, EXTI10), twisted with a ground wire |
+| ADM jumper (back) | closed: LIS3MDL SA1 high, address 0x1E |
 | Everything else | not connected |
+
+The ICM-20948's FSYNC pin went back to GND during the same rework (it was left floating at first).
 
 - **Interrupt:** the LSM6DSOX's data-ready goes to INT1, the chip's usual pin for it (INT2 would
   work too, with a different register). PB10 is on its own interrupt line, separate from the
@@ -63,16 +70,20 @@ the silkscreen.
   another chip. With the two IMUs reading independently, about one ICM-20948 sample in five came
   late by up to 0.4 ms (one LSM6DSOX read), and its timestamps spread from 1777–1781 µs apart to
   1385–2170 µs. A busy-wait of the same length in place of the read changed nothing; only bus
-  traffic did. The fix is a bus window: the sensor task signals after its own transfers for each
-  sample, and the second IMU's task (one priority above it, so it starts at once) reads in the
-  rest of that period if the transfers fit before the next ICM-20948 sample. Spacing is back to
-  1776–1780 µs, and the LSM6DSOX misses nothing.
+  traffic did, and grounding FSYNC later changed nothing (1387–2175 µs with the windows turned
+  off). The fix is a bus window: the sensor task signals after its own transfers for each sample,
+  and the second IMU's task (one priority above it, so it starts at once) reads in the rest of that
+  period if the transfers fit before the next ICM-20948 sample. It checks the room by the clock
+  when a sample arrives, not only when a window opens: waiting for the next window every time
+  delayed some samples past the next one, and lost 1–3 a second once the LIS3MDL answered every
+  poll. The room needed is 0.45 ms, or 0.75 ms on the samples that also poll the LIS3MDL.
 - **The LIS3MDL's address pin floats on this clone.** Most polls at 0x1C got no acknowledge; every
   time, the chip answered at 0x1E instead. The Adafruit board ties SA1 low through a resistor
   (closing the ADM jumper ties it high); this board evidently lacks the resistor. The driver now
   follows the address (on a NACK it tries the other once), which brings it from 27 Hz to about
-  79 Hz, with an occasional error when the pin changes mid-transfer. The fix is hardware: tie SA1
-  to GND (0x1C) or to 3V3 (0x1E).
+  79 Hz, with an occasional error when the pin changes mid-transfer. Closing the ADM jumper ties
+  SA1 high: the chip now answers only at 0x1E, with no errors. The driver still follows the
+  address, for a board without the fix.
 
 ## Plan
 

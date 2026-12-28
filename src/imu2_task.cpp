@@ -35,25 +35,30 @@ void on_data_ready(uint32_t t_us) {
     portYIELD_FROM_ISR(woken);
 }
 
-// The transfers one sample needs: the LSM6DSOX burst (~0.4 ms at 400 kHz) and a LIS3MDL poll
-// (~0.25 ms), with margin.
-constexpr uint32_t kTransferBudgetUs = 750;
+// Bus time one sample needs, with margin: the LSM6DSOX burst takes ~0.4 ms at 400 kHz, and a
+// LIS3MDL poll (every 4th sample) another ~0.25 ms.
+constexpr uint32_t kImuBudgetUs = 450;
+constexpr uint32_t kMagBudgetUs = 300;
 
-// Waits for a bus window with room for this sample's transfers. Gives up after a few ICM-20948
-// periods (sensor task not running, or stalled) and reads anyway.
-void wait_for_bus_window() {
-    for (int tries = 0; tries < 4;) {
-        uint32_t bits = 0;
-        if (xTaskNotifyWait(0, kBitWindow, &bits, pdMS_TO_TICKS(5)) == pdFALSE) {
-            return;  // no windows: the sensor task is not sampling
-        }
-        if (!(bits & kBitWindow)) {
-            continue;  // a data-ready edge; keep waiting for the window
-        }
-        ++tries;
-        const uint32_t since = bsp::timer::micros() - g_window_edge_us;
-        if (since + kTransferBudgetUs < g_window_period_us) {
+// True while the window the sensor task last opened still has room for this sample's transfers.
+// It opens after the sensor task's own transfers for an ICM-20948 sample, and has room while the
+// transfers end before that sample's next edge.
+bool window_has_room(uint32_t budget_us) {
+    const uint32_t since = bsp::timer::micros() - g_window_edge_us;
+    return since + budget_us < g_window_period_us;
+}
+
+// Waits for room in a bus window, judged by the clock, so a sample that arrives inside an open
+// window is read at once; otherwise until the next window opens (at most about one ICM-20948
+// period). Gives up after 5 ms without a window (sensor task not sampling) and reads anyway.
+void wait_for_bus_window(uint32_t budget_us) {
+    for (int wakes = 0; wakes < 8; ++wakes) {
+        if (window_has_room(budget_us)) {
             return;
+        }
+        uint32_t bits = 0;
+        if (xTaskNotifyWait(kBitWindow, kBitWindow, &bits, pdMS_TO_TICKS(5)) == pdFALSE) {
+            return;  // no windows: the sensor task is not sampling
         }
     }
 }
@@ -176,7 +181,8 @@ void imu2_task(void*) {
         if (!(bits & kBitDataReady)) {
             continue;  // a stale window
         }
-        wait_for_bus_window();
+        const bool poll_mag = mag_ok && (st.samples + 1) % kMagPollDivider == 0;
+        wait_for_bus_window(poll_mag ? kImuBudgetUs + kMagBudgetUs : kImuBudgetUs);
         // The newest sample: if another arrived while waiting, the older one is gone (BDU keeps
         // the newer pair whole) and counts as missed.
         const uint32_t t_us = g_edge_us;
@@ -227,7 +233,7 @@ void imu2_task(void*) {
         }
 
         bool mag_new = false;
-        if (mag_ok && st.samples % kMagPollDivider == 0) {
+        if (poll_mag) {
             mag_new = mag.read(t_us, m);
             if (mag_new) {
                 have_mag = true;
