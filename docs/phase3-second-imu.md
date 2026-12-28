@@ -16,9 +16,10 @@ A clone of Adafruit's LSM6DSOX + LIS3MDL 9-DoF breakout: the same layout, with s
 the silkscreen.
 
 - **Axes:** marked on the front: X to the right, Y toward the top header, Z out of the board.
-- **Headers:** the bottom row is labelled VIN, 3Vo, GND, SCL, SDA and INT2. The top row's pins are
-  not labelled on the front; the back shows INTM beside them. Which chip and pin each interrupt
-  label belongs to is checked before wiring.
+- **Headers:** the bottom row is VIN, 3Vo, GND, SCL, SDA and INT2; the top row is INT1, INTM and
+  DRDY. On the Adafruit layout this board copies, INT1 and INT2 are the LSM6DSOX's two interrupt
+  pins, and INTM and DRDY are the LIS3MDL's interrupt and data-ready outputs. Confirm INT1 with the
+  firmware before relying on it: it should pulse at the LSM6DSOX's sample rate.
 - **STEMMA QT / Qwiic connectors** on both sides; not used here.
 
 ![The back of the breakout: sensor ranges, the I2C addresses 0x1C/0x6A and the ADM and ADAG address jumpers](img/phase3-imu-back.jpg)
@@ -37,12 +38,13 @@ the silkscreen.
 | GND | GND |
 | SCL | SCL (D15, PB8) |
 | SDA | SDA (D14, PB9) |
-| LSM6DSOX data-ready (INT2 on the bottom header, or INT1) | D6 (PB10, EXTI10), twisted with a ground wire |
+| INT1 (LSM6DSOX data-ready) | D6 (PB10, EXTI10), twisted with a ground wire |
 | Everything else | not connected |
 
-- **Interrupt:** the LSM6DSOX can route its data-ready signal to either interrupt pin, so the
-  firmware uses whichever is easier to reach. PB10 is on its own interrupt line, separate from the
-  ICM-20948's PA8. The LIS3MDL is polled.
+- **Interrupt:** the LSM6DSOX's data-ready goes to INT1, the chip's usual pin for it (INT2 would
+  work too, with a different register). PB10 is on its own interrupt line, separate from the
+  ICM-20948's PA8. The LIS3MDL is polled, so INTM and DRDY stay unconnected; DRDY can go to a
+  spare pin later if polling proves too coarse.
 - **Pull-ups:** the board's own pull-ups sit in parallel with the 2.0 kΩ ones; the combined value
   stays within spec at 400 kHz.
 - **Mounting:** flat and rigid on the breadboard, close to the ICM-20948. Any orientation works, as
@@ -81,7 +83,5 @@ Steps 1–6 are needed whatever step 7 decides, and the filters don't change unt
 
 ## Open questions
 
-- Which header pin carries the LSM6DSOX's interrupt (bottom-row INT2, or one of the unlabelled top
-  pins).
 - Where it sits on the breadboard and which way its axes face, once mounted.
 - Whether the LIS3MDL is better than the ICM-20948's magnetometer on this breadboard.
