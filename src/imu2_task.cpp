@@ -48,17 +48,27 @@ bool window_has_room(uint32_t budget_us) {
     return since + budget_us < g_window_period_us;
 }
 
+// True when the sensor task has not opened a window for over two ICM-20948 periods: it is not
+// sampling (no data-ready edges, or bus errors), so there are no windows to wait for.
+bool windows_stopped() {
+    return bsp::timer::micros() - g_window_edge_us > 2 * g_window_period_us;
+}
+
 // Waits for room in a bus window, judged by the clock, so a sample that arrives inside an open
 // window is read at once; otherwise until the next window opens (at most about one ICM-20948
-// period). Gives up after 5 ms without a window (sensor task not sampling) and reads anyway.
+// period). Reads at once when the windows have stopped, so the second IMU keeps going when the
+// ICM-20948 doesn't.
 void wait_for_bus_window(uint32_t budget_us) {
     for (int wakes = 0; wakes < 8; ++wakes) {
-        if (window_has_room(budget_us)) {
+        if (window_has_room(budget_us) || windows_stopped()) {
             return;
         }
         uint32_t bits = 0;
-        if (xTaskNotifyWait(kBitWindow, kBitWindow, &bits, pdMS_TO_TICKS(5)) == pdFALSE) {
-            return;  // no windows: the sensor task is not sampling
+        // Wake in time to notice the windows stopping (the period is under 5 ms).
+        const uint32_t wait_us = 2 * g_window_period_us + 500;
+        if (xTaskNotifyWait(kBitWindow, kBitWindow, &bits, pdMS_TO_TICKS((wait_us + 999) / 1000)) == pdFALSE &&
+            windows_stopped()) {
+            return;
         }
     }
 }

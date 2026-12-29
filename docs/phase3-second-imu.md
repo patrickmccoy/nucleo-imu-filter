@@ -76,7 +76,9 @@ The ICM-20948's FSYNC pin went back to GND during the same rework (it was left f
   period if the transfers fit before the next ICM-20948 sample. It checks the room by the clock
   when a sample arrives, not only when a window opens: waiting for the next window every time
   delayed some samples past the next one, and lost 1–3 a second once the LIS3MDL answered every
-  poll. The room needed is 0.45 ms, or 0.75 ms on the samples that also poll the LIS3MDL.
+  poll. The room needed is 0.45 ms, or 0.75 ms on the samples that also poll the LIS3MDL. When
+  no window has opened for two ICM-20948 periods (that IMU has stopped), the second IMU reads at
+  once instead of waiting; before, a failing ICM-20948 cost it up to 300 samples a second.
 - **The LIS3MDL's address pin floats on this clone.** Most polls at 0x1C got no acknowledge; every
   time, the chip answered at 0x1E instead. The Adafruit board ties SA1 low through a resistor
   (closing the ADM jumper ties it high); this board evidently lacks the resistor. The driver now
