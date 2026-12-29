@@ -99,6 +99,15 @@ health line every second. The breakout's own pull-ups are too weak for 400 kHz; 
 resistors, set `kFastBus = false` in `src/sensor_task.cpp` for 100 kHz and 225 Hz. An untwisted INT
 wire picks up false edges from the I2C lines; they are filtered and counted as `INT glitches`.
 
+Both IMUs' samples pass a plausibility check (`src/sample_check.hpp`) before they are logged or
+reach the filters and the gyro bias estimate; rejected samples are counted as `rejected`. A
+sample is rejected when its temperature jumps (more than 2 °C on the ICM-20948, whose readings
+step by up to 0.8 °C, and 0.5 °C on the LSM6DSOX), when accel or gyro steps further than hand-held
+motion does from one sample to the next (8 m/s², 100°/s) unless the readings stay there for 4
+samples, or, on the ICM-20948, when the magnetometer status bytes in its burst have bits set that
+always read 0. A marginal ICM-20948 contact produced such samples; the LSM6DSOX's gyro produces
+a few at power-up.
+
 The second IMU has its own task: the LSM6DSOX at 416 Hz nominal (405 Hz on this chip's clock) on
 its INT1 interrupt, ±4 g and ±500°/s, and the LIS3MDL polled every 4th sample, 80 Hz, ±4 gauss.
 Its samples are logged (`decode` writes `_imu2.csv` and `_mag2.csv`, in its chip axes) but not
@@ -211,8 +220,13 @@ uv run tools/imu.py cal mag     # turn the board slowly through every orientatio
 cmake --build --preset debug --target flash   # rebuild with the new calibration
 ```
 
-Each writes `calibration/icm20948.json` (results and fit residuals) and regenerates
-`src/calibration_data.hpp` from it. The same file holds the mounting rotation (`mount.chip_to_body`)
+Add `--sensor lsm` to calibrate the second IMU (the LSM6DSOX's accelerometer, the LIS3MDL
+magnetometer) the same way. Each writes that sensor's file, `calibration/icm20948.json` or
+`calibration/lsm6dsox.json` (results and fit residuals), and regenerates
+`src/calibration_data.hpp` from both (`kAccel`, `kMag`, `kChipToBody`, and the same with a `2` for
+the second IMU). `cal mag` also reports the field's dip angle against gravity: it should be the
+same in every orientation, and a spread of more than a few degrees means the magnetometer's axes
+don't match the accelerometer's (or the board was turned fast). The same file holds the mounting rotation (`mount.chip_to_body`)
 from the chip's axes to the body frame (forward, right, down), measured rather than read off the
 silkscreen:
 

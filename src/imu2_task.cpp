@@ -1,11 +1,15 @@
 #include "imu2_task.hpp"
 
+#include <cmath>
+
 #include "board.hpp"
 #include "calibration.hpp"
+#include "calibration_data.hpp"
 #include "console.hpp"
 #include "drivers/lis3mdl.hpp"
 #include "drivers/lsm6dsox.hpp"
 #include "log_protocol.hpp"
+#include "sample_check.hpp"
 #include "task.h"
 #include "telemetry.hpp"
 
@@ -88,6 +92,7 @@ struct Stats {
     uint32_t mag_samples = 0;
     uint32_t missed = 0;
     uint32_t bus_errors = 0;
+    uint32_t rejected = 0;
     uint32_t mag_overruns = 0;
     uint32_t read_cycles_sum = 0;
     uint32_t read_cycles_max = 0;
@@ -170,6 +175,7 @@ void imu2_task(void*) {
     bool bias_valid = false;
 
     drivers::Lsm6dsox::Sample s{};
+    sample_check::SpikeFilter spikes;
     drivers::Lis3mdl::Sample m{};
     bool have_mag = false;
     Stats st;
@@ -186,6 +192,7 @@ void imu2_task(void*) {
         if (xTaskNotifyWait(0, kBitDataReady, &bits, pdMS_TO_TICKS(100)) == pdFALSE) {
             console::print("no LSM6DSOX data-ready interrupt for 100 ms: check INT1 -> D6 (PB10)\n");
             have_last = false;
+            spikes.reset();
             continue;
         }
         if (!(bits & kBitDataReady)) {
@@ -219,10 +226,15 @@ void imu2_task(void*) {
                 bsp::imu2_int::enable(true);
                 consecutive_errors = 0;
                 have_last = false;
+                spikes.reset();
             }
             continue;
         }
         consecutive_errors = 0;
+        if (!sample_check::accepted(spikes.check(s.accel_mps2, s.gyro_rps, s.temp_c))) {
+            ++st.rejected;
+            continue;
+        }
         ++st.samples;
         st.read_cycles_sum += c;
         st.read_cycles_max = c > st.read_cycles_max ? c : st.read_cycles_max;
@@ -286,19 +298,25 @@ void imu2_task(void*) {
                 send_info(imu, mag_ok, bias, bias_valid);
                 const logproto::Stats2Payload p{t_us,          st.samples,       st.mag_samples,
                                                 st.missed,     st.bus_errors,    glitches - glitches_reported,
-                                                st.mag_overruns};
+                                                st.mag_overruns, st.rejected};
                 (void)telemetry::send(logproto::FrameType::Stats2, &p, sizeof p);
             } else {
-                const cal::Vec3 g = {s.gyro_rps[0] - bias[0], s.gyro_rps[1] - bias[1], s.gyro_rps[2] - bias[2]};
-                console::print("imu2 acc %7.3f %7.3f %7.3f m/s2  gyr %6.2f %6.2f %6.2f dps  mag %6.1f %6.1f %6.1f uT"
-                               "  %.1f C (chip axes)\n",
-                               d(s.accel_mps2[0]), d(s.accel_mps2[1]), d(s.accel_mps2[2]), d(g[0] * kRadToDeg),
-                               d(g[1] * kRadToDeg), d(g[2] * kRadToDeg), d(have_mag ? m.mag_uT[0] : 0.0f),
-                               d(have_mag ? m.mag_uT[1] : 0.0f), d(have_mag ? m.mag_uT[2] : 0.0f), d(s.temp_c));
-                console::print("-- imu2 %.1f Hz | mag %.1f Hz | missed %lu | bus errors %lu | mag overruns %lu | "
-                               "INT glitches %lu | read %lu us avg, %lu max | dt %lu..%lu us%s\n",
+                // Calibrated and in the body frame (forward, right, down), as for the ICM-20948. The
+                // LIS3MDL shares the LSM6DSOX's axes and mounting.
+                const cal::Vec3 a = cal::rotate(cal::kChipToBody2, cal::kAccel2.apply(s.accel_mps2));
+                const cal::Vec3 g = cal::rotate(
+                    cal::kChipToBody2, {s.gyro_rps[0] - bias[0], s.gyro_rps[1] - bias[1], s.gyro_rps[2] - bias[2]});
+                const cal::Vec3 mb = have_mag ? cal::rotate(cal::kChipToBody2, cal::kMag2.apply(m.mag_uT)) : cal::Vec3{};
+                console::print("imu2 acc %7.3f %7.3f %7.3f |%6.3f| m/s2  gyr %6.2f %6.2f %6.2f dps  "
+                               "mag %6.1f %6.1f %6.1f |%5.1f| uT  %.1f C\n",
+                               d(a[0]), d(a[1]), d(a[2]), d(std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])),
+                               d(g[0] * kRadToDeg), d(g[1] * kRadToDeg), d(g[2] * kRadToDeg), d(mb[0]), d(mb[1]),
+                               d(mb[2]), d(std::sqrt(mb[0] * mb[0] + mb[1] * mb[1] + mb[2] * mb[2])), d(s.temp_c));
+                console::print("-- imu2 %.1f Hz | mag %.1f Hz | missed %lu | bus errors %lu | rejected %lu | "
+                               "mag overruns %lu | INT glitches %lu | read %lu us avg, %lu max | dt %lu..%lu us%s\n",
                                d(static_cast<float>(st.samples) / secs), d(static_cast<float>(st.mag_samples) / secs),
                                static_cast<unsigned long>(st.missed), static_cast<unsigned long>(st.bus_errors),
+                               static_cast<unsigned long>(st.rejected),
                                static_cast<unsigned long>(st.mag_overruns),
                                static_cast<unsigned long>(glitches - glitches_reported),
                                static_cast<unsigned long>(bsp::cycles::to_us(st.read_cycles_sum / (st.samples ? st.samples : 1))),

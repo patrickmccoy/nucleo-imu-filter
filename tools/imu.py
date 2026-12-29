@@ -12,6 +12,7 @@ decoding, and accelerometer / magnetometer calibration.
                                               (and LOG_imu2.csv, LOG_mag2.csv: the second IMU)
     uv run tools/imu.py cal accel             guided six-position accelerometer calibration
     uv run tools/imu.py cal mag               magnetometer ellipsoid fit (rotate the board)
+    uv run tools/imu.py cal accel --sensor lsm the same for the LSM6DSOX (and cal mag --sensor lsm: LIS3MDL)
     uv run tools/imu.py cal accel --log F.bin fit from an earlier recording instead
     uv run tools/imu.py cal mount --log F.bin mounting of both IMUs from a level / nose-up / right-down log
     uv run tools/imu.py view [--record]       live 3D attitude in the browser (tools/viewer)
@@ -41,20 +42,58 @@ import serial.tools.list_ports
 
 ROOT = Path(__file__).resolve().parent.parent
 CAL_JSON = ROOT / "calibration" / "icm20948.json"
-CAL2_JSON = ROOT / "calibration" / "lsm6dsox.json"  # the second IMU (mounting so far)
+CAL2_JSON = ROOT / "calibration" / "lsm6dsox.json"  # the second IMU: LSM6DSOX and its LIS3MDL
 CAL_HEADER = ROOT / "src" / "calibration_data.hpp"
+
+
+class Sensor:
+    """One IMU and its magnetometer: where its samples are in a log and on the link, and its
+    calibration file. Calibrations are in that chip's own axes; the mounting rotates them into
+    the body frame."""
+
+    def __init__(self, key, imu, mag, cal_json, log_suffix, ft_imu, ft_mag, mag_flag_unusable, header_suffix):
+        self.key, self.imu, self.mag, self.cal_json = key, imu, mag, cal_json
+        self.sfx = log_suffix  # "" or "2": the read_log keys and CSV names
+        self.ft_imu, self.ft_mag = ft_imu, ft_mag
+        # The ICM-20948's mag flag is an overflow (sample unusable); the LIS3MDL's an overrun (a
+        # sample was overwritten before it was read; this one is fine).
+        self.mag_flag_unusable = mag_flag_unusable
+        self.header_suffix = header_suffix  # kAccel / kAccel2 ...
+
+    def info(self, log_or_link):
+        return log_or_link["info" + self.sfx] if isinstance(log_or_link, dict) else getattr(log_or_link, "info" + self.sfx)
+
+    def accel(self, log):
+        return log["accel" + self.sfx], log["gyro" + self.sfx], log["t_imu" + self.sfx]
+
+    def mag_samples(self, log):
+        """Usable magnetometer samples and their times."""
+        m, t, flag = log["mag" + self.sfx], log["t_mag" + self.sfx], log["mag" + ("_overflow" if not self.sfx else "2_overrun")]
+        ok = ~flag if self.mag_flag_unusable else np.ones(len(m), dtype=bool)
+        return m[ok], t[ok]
+
+    def load(self):
+        return json.loads(self.cal_json.read_text()) if self.cal_json.exists() else {"imu": self.imu}
+
 LOG_DIR = ROOT / "logs"
 
 BAUD = 921600
 GRAVITY = 9.80665
-PROTOCOL_VERSIONS = (1, 2, 3, 4, 5, 6, 7)  # 2 added Attitude frames, 3 a filter id in them, 4 uncertainties,
+PROTOCOL_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8)  # 2 added Attitude frames, 3 a filter id in them, 4 uncertainties,
                                            # 5 Baro frames and baro counters in Stats, 6 Altitude frames,
                                            # 7 the second IMU (Imu2, Mag2, Info2, Stats2)
 
 FT_IMU, FT_MAG, FT_ATT, FT_BARO, FT_ALT, FT_INFO, FT_STATS, FT_TEXT = 0x01, 0x02, 0x03, 0x04, 0x05, 0x10, 0x11, 0x20
 FT_IMU2, FT_MAG2, FT_INFO2, FT_STATS2 = 0x06, 0x07, 0x12, 0x13  # second IMU (LSM6DSOX + LIS3MDL)
+
+SENSORS = {
+    "icm": Sensor("icm", "ICM-20948", "AK09916", CAL_JSON, "", FT_IMU, FT_MAG, True, ""),
+    "lsm": Sensor("lsm", "LSM6DSOX", "LIS3MDL", CAL2_JSON, "2", FT_IMU2, FT_MAG2, False, "2"),
+}
 INFO2_FMT = struct.Struct("<BBBB7f3f")  # imu id, mag id, bias valid, -, rates, scales, temp, gyro bias
-STATS2_FMT = struct.Struct("<7I")       # t_us, imu samples, mag samples, missed, bus errors, glitches, mag overruns
+STATS2_FMT = struct.Struct("<8I")       # t_us, imu samples, mag samples, missed, bus errors, glitches, mag overruns,
+                                        # rejected (protocol 8)
+STATS2_7_FMT = struct.Struct("<7I")     # protocol 7
 IMU_FMT = struct.Struct("<I3h3hh")
 MAG_FMT = struct.Struct("<I3hB")
 BARO_FMT = struct.Struct("<Iff")          # t_us, pressure Pa, temperature C
@@ -81,16 +120,20 @@ def unpack_attitude(p):
 def filter_name(i):
     return FILTER_NAMES.get(int(i), f"filter{int(i)}")
 INFO_FMT = struct.Struct("<BBBBffffff3f")
-STATS_FMT = struct.Struct("<9I")   # protocol 5: + baro samples, baro errors
+STATS_FMT = struct.Struct("<10I")  # protocol 8: + rejected samples
+STATS5_FMT = struct.Struct("<9I")  # protocols 5-7: + baro samples, baro errors
 STATS4_FMT = struct.Struct("<7I")  # protocols 1-4
 
 
 def unpack_stats(p):
-    """Stats frame as 9 counters; older frames get zero baro counters. None if not a Stats payload."""
+    """Stats frame as 10 counters; older frames get zeros for the counters they lack. None if not a
+    Stats payload."""
     if len(p) == STATS_FMT.size:
         return STATS_FMT.unpack(p)
+    if len(p) == STATS5_FMT.size:
+        return STATS5_FMT.unpack(p) + (0,)
     if len(p) == STATS4_FMT.size:
-        return STATS4_FMT.unpack(p) + (0, 0)
+        return STATS4_FMT.unpack(p) + (0, 0, 0)
     return None
 
 
@@ -232,6 +275,7 @@ class Link:
         self.echo_text = echo_text
         self.decoder = FrameDecoder()
         self.info = None
+        self.info2 = None  # the second IMU's Info2 frame, if it sends one
         self.stop = threading.Event()
         self.bytes_in = 0
         self.text = ""  # board text not yet ended by a newline (Text frames carry up to 120 bytes)
@@ -246,12 +290,15 @@ class Link:
     LEASE_S = 2
     RENEW_S = 1.0
 
-    def start_log(self):
+    def start_log(self, need_info2=False):
         self.ser.reset_input_buffer()
         self.want_log = True
         self.thread.start()
         t0 = time.time()
-        while self.info is None:
+        while self.info is None or (need_info2 and self.info2 is None):
+            if self.info is not None and need_info2 and time.time() - t0 > 3:
+                self.close()
+                sys.exit("no frames from the second IMU: is the LSM6DSOX connected (see the boot messages)?")
             if time.time() - t0 > 3:
                 self.close()
                 sys.exit("no log frames from the board: is the firmware flashed, the port right, and the\n"
@@ -274,6 +321,8 @@ class Link:
             for ftype, payload in self.decoder.feed(data):
                 if ftype == FT_INFO and len(payload) == INFO_FMT.size:
                     self.info = Info(payload)
+                elif ftype == FT_INFO2 and len(payload) == INFO2_FMT.size:
+                    self.info2 = Info2(payload)
                 elif ftype == FT_TEXT and self.echo_text:
                     self.text += payload.decode(errors="replace").replace("\r", "")
                     *lines, self.text = self.text.split("\n")
@@ -338,6 +387,8 @@ def read_log(path):
             infos2.append(Info2(p))
         elif ftype == FT_STATS2 and len(p) == STATS2_FMT.size:
             stats2.append(STATS2_FMT.unpack(p))
+        elif ftype == FT_STATS2 and len(p) == STATS2_7_FMT.size:
+            stats2.append(STATS2_7_FMT.unpack(p) + (0,))
         elif ftype == FT_TEXT:
             texts.append(p.decode(errors="replace"))
     if not infos:
@@ -362,11 +413,11 @@ def read_log(path):
         "pressure": baro[:, 1],
         "baro_temp": baro[:, 2],
         "alt": np.array(alt, dtype=np.float64).reshape(-1, 10),
-        "stats": np.array(stats, dtype=np.int64).reshape(-1, 9),
+        "stats": np.array(stats, dtype=np.int64).reshape(-1, 10),
         "att": np.array(att, dtype=np.float64).reshape(-1, ATT_FIELDS),
         "texts": texts,
         "info2": infos2[0] if infos2 else None,
-        "stats2": np.array(stats2, dtype=np.int64).reshape(-1, 7),
+        "stats2": np.array(stats2, dtype=np.int64).reshape(-1, 8),
         "frames": dec.frames,
         "bad_frames": dec.bad,
     }
@@ -413,6 +464,7 @@ def summarize(log):
         "bad_frames": log["bad_frames"],
         "board_missed": int(st[:, 3].sum()) if len(st) else 0,
         "board_bus_errors": int(st[:, 4].sum()) if len(st) else 0,
+        "board_rejected": int(st[:, 9].sum()) if len(st) else 0,
         "board_int_glitches": int(st[:, 5].sum()) if len(st) else 0,
         "uart_dropped_bytes": int(st[-1, 6] - st[0, 6]) if len(st) > 1 else 0,
         "baro_samples": int(len(tb)),
@@ -430,6 +482,7 @@ def summarize(log):
             "mag2_rate_hz": round((len(tm2) - 1) / ((tm2[-1] - tm2[0]) * 1e-6), 2) if len(tm2) > 1 else 0,
             "imu2_board_missed": int(st2[:, 3].sum()) if len(st2) else 0,
             "imu2_board_bus_errors": int(st2[:, 4].sum()) if len(st2) else 0,
+            "imu2_board_rejected": int(st2[:, 7].sum()) if len(st2) else 0,
             "imu2_board_int_glitches": int(st2[:, 5].sum()) if len(st2) else 0,
         })
     return s
@@ -440,7 +493,7 @@ def print_summary(s):
         f"  {s['duration_s']:.1f} s | imu {s['imu_samples']} samples, {s['imu_rate_hz']} Hz, {s['imu_gaps']} gaps | "
         f"mag {s['mag_samples']} samples, {s['mag_rate_hz']} Hz, {s['mag_overflows']} overflows\n"
         f"  frames {s['frames']} ok, {s['bad_frames']} bad | board: missed {s['board_missed']}, "
-        f"bus errors {s['board_bus_errors']}, INT glitches {s['board_int_glitches']}, "
+        f"bus errors {s['board_bus_errors']}, rejected {s['board_rejected']}, INT glitches {s['board_int_glitches']}, "
         f"dropped {s['uart_dropped_bytes']} B"
     )
     if s["baro_samples"]:
@@ -448,7 +501,8 @@ def print_summary(s):
     if "imu2_samples" in s:
         print(f"  imu2 {s['imu2_samples']} samples, {s['imu2_rate_hz']} Hz, {s['imu2_gaps']} gaps | "
               f"mag2 {s['mag2_samples']} samples, {s['mag2_rate_hz']} Hz | board: missed {s['imu2_board_missed']}, "
-              f"bus errors {s['imu2_board_bus_errors']}, INT glitches {s['imu2_board_int_glitches']}")
+              f"bus errors {s['imu2_board_bus_errors']}, rejected {s['imu2_board_rejected']}, "
+              f"INT glitches {s['imu2_board_int_glitches']}")
     if s["imu_gaps"] or s["bad_frames"] or s["uart_dropped_bytes"] or s.get("imu2_gaps"):
         print("  warning: the log has gaps or lost frames")
     if s["mag_rate_hz"] > 110:
@@ -460,26 +514,32 @@ def mount_matrix(cal):
     return np.array(cal.get("mount", {}).get("chip_to_body", np.eye(3)), dtype=float)
 
 
-def write_calibrated(log, cal, stem, t0):
-    """Writes the samples with calibration/icm20948.json applied, the board's gyro bias removed and
+def write_calibrated(log, cal, stem, t0, sensor=None):
+    """Writes one sensor's samples with its calibration applied, the board's gyro bias removed and
     the axes rotated into the body frame (FRD): what the filters take as input. Needs both accel
-    and mag calibrations."""
-    if "accel" not in cal or "mag" not in cal:
-        return False
+    and mag calibrations. Files: <stem>_imu_cal.csv / _mag_cal.csv, or _imu2_cal.csv / _mag2_cal.csv
+    for the second IMU. Returns the file names written."""
+    sensor = sensor or SENSORS["icm"]
+    if "accel" not in cal or "mag" not in cal or sensor.info(log) is None:
+        return []
+    acc, gyr, t_imu = sensor.accel(log)
+    if not len(acc):
+        return []
     R = mount_matrix(cal)
-    a = ((log["accel"] - np.array(cal["accel"]["bias_mps2"])) * np.array(cal["accel"]["scale"])) @ R.T
-    g = (log["gyro"] - np.array(log["info"].gyro_bias)) @ R.T
-    ok = ~log["mag_overflow"]
-    m = ((log["mag"][ok] - np.array(cal["mag"]["hard_iron_uT"])) @ np.array(cal["mag"]["soft_iron"]).T) @ R.T
-    with open(f"{stem}_imu_cal.csv", "w") as f:
+    a = ((acc - np.array(cal["accel"]["bias_mps2"])) * np.array(cal["accel"]["scale"])) @ R.T
+    g = (gyr - np.array(sensor.info(log).gyro_bias)) @ R.T
+    mag, t_mag = sensor.mag_samples(log)
+    m = ((mag - np.array(cal["mag"]["hard_iron_uT"])) @ np.array(cal["mag"]["soft_iron"]).T) @ R.T
+    sfx = sensor.sfx
+    with open(f"{stem}_imu{sfx}_cal.csv", "w") as f:
         f.write("t_us,ax_mps2,ay_mps2,az_mps2,gx_rps,gy_rps,gz_rps,temp_c\n")
-        for t, ai, gi, tc in zip(log["t_imu"], a, g, log["temp"]):
+        for t, ai, gi, tc in zip(t_imu, a, g, log["temp" + sfx]):
             f.write(f"{t - t0},{ai[0]:.6g},{ai[1]:.6g},{ai[2]:.6g},{gi[0]:.6g},{gi[1]:.6g},{gi[2]:.6g},{tc:.3f}\n")
-    with open(f"{stem}_mag_cal.csv", "w") as f:
+    with open(f"{stem}_mag{sfx}_cal.csv", "w") as f:
         f.write("t_us,mx_uT,my_uT,mz_uT\n")
-        for t, mi in zip(log["t_mag"][ok], m):
+        for t, mi in zip(t_mag, m):
             f.write(f"{t - t0},{mi[0]:.6g},{mi[1]:.6g},{mi[2]:.6g}\n")
-    return True
+    return [f"{stem.name}_imu{sfx}_cal.csv", f"{stem.name}_mag{sfx}_cal.csv"]
 
 
 def quat_to_euler_deg(q):
@@ -532,9 +592,10 @@ def write_altitude(alt, stem, t0):
     return name
 
 
-def decode(path, quiet=False, cal_path=None, out_dir=None):
-    """Decodes a .bin log. cal_path: calibration JSON to apply (default calibration/icm20948.json);
-    out_dir: where to write the CSVs and JSON (default: next to the log)."""
+def decode(path, quiet=False, cal_path=None, out_dir=None, cal2_path=None):
+    """Decodes a .bin log. cal_path / cal2_path: calibration JSON to apply to each IMU (default
+    calibration/icm20948.json and calibration/lsm6dsox.json); out_dir: where to write the CSVs and
+    JSON (default: next to the log)."""
     path = Path(path)
     cal_path = Path(cal_path) if cal_path else CAL_JSON
     log = read_log(path)
@@ -551,7 +612,7 @@ def decode(path, quiet=False, cal_path=None, out_dir=None):
     summary = summarize(log)
     meta = {
         "source": path.name,
-        "frame": "_imu.csv/_mag.csv: ICM-20948 chip axes; _cal.csv: body frame (FRD) via calibration mount",
+        "frame": "_imu.csv/_mag.csv, _imu2.csv/_mag2.csv: each chip's axes; _cal.csv: body frame (FRD) via its mount",
         "units": "SI, uncalibrated; gyro bias not removed (see gyro_bias_rps)",
         "t_us": "microseconds since the first IMU sample",
         **log["info"].as_dict(),
@@ -586,8 +647,12 @@ def decode(path, quiet=False, cal_path=None, out_dir=None):
     if cal_path.exists():
         cal = json.loads(cal_path.read_text())
         meta["calibration_file"] = cal
-        if write_calibrated(log, cal, stem, t0):
-            outputs += [f"{stem.name}_imu_cal.csv", f"{stem.name}_mag_cal.csv"]
+        outputs += write_calibrated(log, cal, stem, t0)
+    cal2_path = Path(cal2_path) if cal2_path else CAL2_JSON
+    if cal2_path.exists() and log["info2"] is not None:
+        cal2 = json.loads(cal2_path.read_text())
+        meta["calibration_file2"] = cal2
+        outputs += write_calibrated(log, cal2, stem, t0, SENSORS["lsm"])
     Path(f"{stem}.json").write_text(json.dumps(meta, indent=2) + "\n")
     if not quiet:
         print(f"decoded {path.name} -> {', '.join(outputs)}, {stem.name}.json")
@@ -600,26 +665,30 @@ def decode(path, quiet=False, cal_path=None, out_dir=None):
 
 
 class Collector:
-    """Collects samples from Link frames; thread-safe snapshots for the main thread."""
+    """Collects one sensor's samples from Link frames; thread-safe snapshots for the main thread."""
 
-    def __init__(self, keep_s=3.0):
+    def __init__(self, sensor, keep_s=3.0):
+        self.sensor = sensor
         self.lock = threading.Lock()
         self.recent = deque(maxlen=int(keep_s * 1200))  # (accel_counts, gyro_counts)
         self.capture = None  # list while capturing IMU samples
-        self.mag = None  # list while capturing mag samples
+        self.mag = None  # list of (t_us, counts) while capturing mag samples
+        self.mag_accel = []  # (t_us, accel counts) while capturing mag samples, for the dip check
 
     def on_frame(self, ftype, p):
-        if ftype == FT_IMU and len(p) == IMU_FMT.size:
+        if ftype == self.sensor.ft_imu and len(p) == IMU_FMT.size:
             f = IMU_FMT.unpack(p)
             with self.lock:
                 self.recent.append((f[1:4], f[4:7]))
                 if self.capture is not None:
                     self.capture.append((f[1:4], f[4:7]))
-        elif ftype == FT_MAG and len(p) == MAG_FMT.size and self.mag is not None:
+                if self.mag is not None:
+                    self.mag_accel.append((f[0], f[1:4]))
+        elif ftype == self.sensor.ft_mag and len(p) == MAG_FMT.size and self.mag is not None:
             f = MAG_FMT.unpack(p)
-            if not f[4] & 1:
+            if not (self.sensor.mag_flag_unusable and f[4] & 1):
                 with self.lock:
-                    self.mag.append(f[1:4])
+                    self.mag.append((f[0], f[1:4]))
 
     def latest(self, n):
         with self.lock:
@@ -771,13 +840,17 @@ def still_segments(accel, gyro, rate_hz, accel_std=STILL_ACCEL_STD, gyro_std=STI
 
 
 def cal_accel(args):
+    sensor = SENSORS[args.sensor]
     if args.log:
         log = read_log(args.log)
-        poses = still_segments(log["accel"], log["gyro"], log["info"].rate_hz)
+        if sensor.info(log) is None or not len(sensor.accel(log)[0]):
+            sys.exit(f"{args.log}: no {sensor.imu} samples")
+        accel, gyro, _ = sensor.accel(log)
+        poses = still_segments(accel, gyro, sensor.info(log).rate_hz)
         print(f"{args.log}: {len(poses)} still poses found")
         source = Path(args.log).name
     else:
-        poses, source = accel_live(args)
+        poses, source = accel_live(args, sensor)
     covered = {up_axis(p)[0] for p in poses}
     missing = [a for a in AXES if a not in covered]
     if missing:
@@ -785,6 +858,7 @@ def cal_accel(args):
     b, s, res = fit_accel(poses)
     rms = accel_report(poses, b, s, res)
     save_calibration(
+        sensor,
         "accel",
         {
             "bias_mps2": b.tolist(),
@@ -797,15 +871,15 @@ def cal_accel(args):
     )
 
 
-def accel_live(args):
-    path = new_log_path("accel")
-    col = Collector()
+def accel_live(args, sensor):
+    path = new_log_path("accel" if sensor.key == "icm" else f"accel_{sensor.key}")
+    col = Collector(sensor)
     with open(path, "wb") as raw:
         link = Link(find_port(args.port), raw_file=raw, on_frame=col.on_frame, echo_text=False)
-        link.start_log()
-        info = link.info
+        link.start_log(need_info2=sensor.sfx == "2")
+        info = sensor.info(link)
         print(
-            "Accelerometer calibration. Hold the board still in each orientation and press Enter.\n"
+            f"{sensor.imu} accelerometer calibration. Hold the board still in each orientation and press Enter.\n"
             "Needed: each sensor axis pointing straight up once (+X, -X, +Y, -Y, +Z, -Z), then at\n"
             "least 2 extra poses tilted at odd angles to check the fit. Type 'd' + Enter when done,\n"
             "'q' + Enter to abort. The status line shows which axis currently points up.\n"
@@ -975,8 +1049,8 @@ def cal_mount(args):
         Qa, Qb = Ra @ Sa.T, Rb @ Sb.T
         rel = np.degrees(np.arccos(np.clip((np.trace(Qa @ Qb.T) - 1) / 2, -1, 1)))
         print(f"once their axes are mapped, the two chips sit {rel:.1f} deg from parallel")
-    write_header(json.loads(CAL_JSON.read_text()))
-    print(f"wrote {CAL_HEADER.relative_to(ROOT)}; rebuild and flash to use the ICM-20948 mounting")
+    write_all_headers()
+    print(f"wrote {CAL_HEADER.relative_to(ROOT)}; rebuild and flash to use the mountings")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1039,12 +1113,16 @@ def mag_report(m, h, A, R, radii):
 
 
 def cal_mag(args):
+    sensor = SENSORS[args.sensor]
     if args.log:
         log = read_log(args.log)
-        m = log["mag"][~log["mag_overflow"]]
+        if sensor.info(log) is None:
+            sys.exit(f"{args.log}: no {sensor.imu} samples")
+        m, tm = sensor.mag_samples(log)
+        accel, _, ta = sensor.accel(log)
         source = Path(args.log).name
     else:
-        m, source = mag_live(args)
+        m, tm, accel, ta, source = mag_live(args, sensor)
     if len(m) < 300:
         sys.exit(f"only {len(m)} magnetometer samples; need 300+")
     try:
@@ -1052,7 +1130,9 @@ def cal_mag(args):
     except (ValueError, np.linalg.LinAlgError) as e:
         sys.exit(f"magnetometer fit failed: {e}")
     spread = mag_report(m, h, A, R, radii)
+    dip = dip_check((m - h) @ A.T, tm, accel, ta, sensor)
     save_calibration(
+        sensor,
         "mag",
         {
             "hard_iron_uT": h.tolist(),
@@ -1061,22 +1141,50 @@ def cal_mag(args):
             "norm_spread_pct": spread,
             "samples": int(len(m)),
             "coverage_of_26": coverage(m),
+            **({"dip_deg": dip[0], "dip_spread_deg": dip[1]} if dip else {}),
             "source": source,
             "date": dt.date.today().isoformat(),
         },
     )
 
 
-def mag_live(args):
-    path = new_log_path("mag")
-    col = Collector()
+def dip_check(m_cal, tm, accel, ta, sensor, quiet=False):
+    """The field's dip below horizontal for each calibrated magnetometer sample, against gravity
+    from the accelerometer sample nearest in time. The dip is the same in every orientation only
+    if the magnetometer's axes match the accelerometer's, so its spread checks that (and how still
+    the board was). Uses samples where |a| is within 0.5 m/s^2 of g. Returns (median, spread) in
+    degrees, or None with too few samples."""
+    if len(m_cal) == 0 or len(accel) == 0:
+        return None
+    ta_u, tm_u = unwrap_us(np.asarray(ta, dtype=np.int64)), unwrap_us(np.asarray(tm, dtype=np.int64))
+    idx = np.clip(np.searchsorted(ta_u, tm_u), 0, len(ta_u) - 1)
+    a = np.asarray(accel, dtype=float)[idx]
+    an = np.linalg.norm(a, axis=1)
+    keep = np.abs(an - GRAVITY) < 0.5
+    if keep.sum() < 100:
+        return None
+    m = np.asarray(m_cal, dtype=float)[keep]
+    down = -a[keep] / an[keep, None]  # the accelerometer reads +g upward
+    dip = np.degrees(np.arcsin(np.clip(np.sum(m * down, axis=1) / np.linalg.norm(m, axis=1), -1, 1)))
+    med, spread = float(np.median(dip)), float(np.std(dip))
+    if not quiet:
+        print(f"  dip {med:.1f} deg, spread {spread:.1f} deg over {int(keep.sum())} samples")
+        if spread > 8:
+            print(f"  warning: the dip changes with orientation: the {sensor.mag}'s axes may not match the "
+                  f"{sensor.imu}'s, or the board moved fast")
+    return med, spread
+
+
+def mag_live(args, sensor):
+    path = new_log_path("mag" if sensor.key == "icm" else f"mag_{sensor.key}")
+    col = Collector(sensor)
     col.mag = []
     with open(path, "wb") as raw:
         link = Link(find_port(args.port), raw_file=raw, on_frame=col.on_frame, echo_text=False)
-        link.start_log()
-        info = link.info
+        link.start_log(need_info2=sensor.sfx == "2")
+        info = sensor.info(link)
         print(
-            f"Magnetometer calibration: for up to {args.seconds:.0f} s, slowly turn the board through every\n"
+            f"{sensor.mag} magnetometer calibration: for up to {args.seconds:.0f} s, slowly turn the board through every\n"
             "orientation (roll it over on all sides, spin it flat, tumble it), away from metal and magnets.\n"
             "Press Enter to stop early once coverage is 24/26 or better.\n"
         )
@@ -1084,7 +1192,7 @@ def mag_live(args):
         try:
             while time.time() - t0 < args.seconds:
                 with col.lock:
-                    m = np.array(col.mag, dtype=float) * info.mag_scale
+                    m = np.array([c for _, c in col.mag], dtype=float).reshape(-1, 3) * info.mag_scale
                 sys.stdout.write(f"\r\033[K  {time.time() - t0:4.0f} s | {len(m)} samples | directions {coverage(m)}/26  ")
                 sys.stdout.flush()
                 if stdin_line_ready(0.3) is not None:
@@ -1093,20 +1201,24 @@ def mag_live(args):
             link.close()
     print(f"\nrecorded {path.relative_to(ROOT)}")
     with col.lock:
-        return np.array(col.mag, dtype=float) * info.mag_scale, path.name
+        tm = np.array([t for t, _ in col.mag], dtype=np.int64)
+        m = np.array([c for _, c in col.mag], dtype=float).reshape(-1, 3) * info.mag_scale
+        ta = np.array([t for t, _ in col.mag_accel], dtype=np.int64)
+        accel = np.array([c for _, c in col.mag_accel], dtype=float).reshape(-1, 3) * info.accel_scale
+    return m, tm, accel, ta, path.name
 
 
 # ---------------------------------------------------------------------------------------------
 # Calibration file and generated header
 
 
-def save_calibration(kind, values):
-    data = json.loads(CAL_JSON.read_text()) if CAL_JSON.exists() else {"imu": "ICM-20948"}
+def save_calibration(sensor, kind, values):
+    data = sensor.load()
     data[kind] = values
-    CAL_JSON.parent.mkdir(exist_ok=True)
-    CAL_JSON.write_text(json.dumps(data, indent=2) + "\n")
-    write_header(data)
-    print(f"\nsaved {CAL_JSON.relative_to(ROOT)} and {CAL_HEADER.relative_to(ROOT)}; rebuild and flash to use it")
+    sensor.cal_json.parent.mkdir(exist_ok=True)
+    sensor.cal_json.write_text(json.dumps(data, indent=2) + "\n")
+    write_all_headers()
+    print(f"\nsaved {sensor.cal_json.relative_to(ROOT)} and {CAL_HEADER.relative_to(ROOT)}; rebuild and flash to use it")
 
 
 def fmt(x):
@@ -1117,9 +1229,48 @@ def fmt(x):
     return s + "f"
 
 
-def write_header(data):
+def header_block(data, suffix, imu, mag):
+    """The calibration constants for one sensor: kAccel{suffix}, kMag{suffix}, kChipToBody{suffix}."""
+    lines = []
+    a = data.get("accel")
+    if a:
+        lines += [
+            f"// {imu} accelerometer: {a['poses']} poses, residual {a['residual_rms_mg']:.2f} mg RMS ({a['source']}, {a['date']})",
+            f"inline constexpr AccelCalibration kAccel{suffix}{{",
+            f"    Vec3{{{', '.join(fmt(v) for v in a['bias_mps2'])}}},",
+            f"    Vec3{{{', '.join(fmt(v) for v in a['scale'])}}},",
+            "};",
+        ]
+    else:
+        lines += [f"// {imu} accelerometer: not calibrated", f"inline constexpr AccelCalibration kAccel{suffix}{{}};"]
+    lines.append("")
+    m = data.get("mag")
+    if m:
+        rows = ",\n          ".join(f"Vec3{{{', '.join(fmt(v) for v in row)}}}" for row in m["soft_iron"])
+        lines += [
+            f"// {mag} magnetometer: {m['samples']} samples, |m| spread {m['norm_spread_pct']:.2f}% ({m['source']}, {m['date']})",
+            f"inline constexpr MagCalibration kMag{suffix}{{",
+            f"    Vec3{{{', '.join(fmt(v) for v in m['hard_iron_uT'])}}},",
+            f"    Mat3{{{rows}}},",
+            f"    {fmt(m['field_uT'])},",
+            "};",
+        ]
+    else:
+        lines += [f"// {mag} magnetometer: not calibrated", f"inline constexpr MagCalibration kMag{suffix}{{}};"]
+    R = mount_matrix(data)
+    rows = ",\n          ".join(f"Vec3{{{', '.join(fmt(v) for v in row)}}}" for row in R)
+    note = data.get("mount", {}).get("note", "not set: chip axes are the body axes")
+    lines += ["", f"// {imu} mounting: chip axes -> body axes (FRD). {note}",
+              f"inline constexpr Mat3 kChipToBody{suffix}{{{rows}}};"]
+    return lines
+
+
+def write_header(data, data2=None):
+    """src/calibration_data.hpp from the ICM-20948's calibration (data) and the second IMU's
+    (data2: the LSM6DSOX and its LIS3MDL, suffix 2)."""
     lines = [
-        "// Generated by tools/imu.py from calibration/icm20948.json. Do not edit by hand.",
+        "// Generated by tools/imu.py from calibration/icm20948.json and calibration/lsm6dsox.json.",
+        "// Do not edit by hand.",
         "#pragma once",
         "",
         '#include "calibration.hpp"',
@@ -1127,37 +1278,15 @@ def write_header(data):
         "namespace cal {",
         "",
     ]
-    a = data.get("accel")
-    if a:
-        lines += [
-            f"// Accelerometer: {a['poses']} poses, residual {a['residual_rms_mg']:.2f} mg RMS ({a['source']}, {a['date']})",
-            "inline constexpr AccelCalibration kAccel{",
-            f"    Vec3{{{', '.join(fmt(v) for v in a['bias_mps2'])}}},",
-            f"    Vec3{{{', '.join(fmt(v) for v in a['scale'])}}},",
-            "};",
-        ]
-    else:
-        lines += ["// Accelerometer: not calibrated", "inline constexpr AccelCalibration kAccel{};"]
-    lines.append("")
-    m = data.get("mag")
-    if m:
-        rows = ",\n          ".join(f"Vec3{{{', '.join(fmt(v) for v in row)}}}" for row in m["soft_iron"])
-        lines += [
-            f"// Magnetometer: {m['samples']} samples, |m| spread {m['norm_spread_pct']:.2f}% ({m['source']}, {m['date']})",
-            "inline constexpr MagCalibration kMag{",
-            f"    Vec3{{{', '.join(fmt(v) for v in m['hard_iron_uT'])}}},",
-            f"    Mat3{{{rows}}},",
-            f"    {fmt(m['field_uT'])},",
-            "};",
-        ]
-    else:
-        lines += ["// Magnetometer: not calibrated", "inline constexpr MagCalibration kMag{};"]
-    R = mount_matrix(data)
-    rows = ",\n          ".join(f"Vec3{{{', '.join(fmt(v) for v in row)}}}" for row in R)
-    note = data.get("mount", {}).get("note", "not set: chip axes are the body axes")
-    lines += ["", f"// Mounting: chip axes -> body axes (FRD). {note}", f"inline constexpr Mat3 kChipToBody{{{rows}}};"]
+    lines += header_block(data, "", "ICM-20948", "AK09916")
+    lines += ["", "// Second IMU: LSM6DSOX accelerometer and gyro, LIS3MDL magnetometer, in the LSM6DSOX's axes.", ""]
+    lines += header_block(data2 or {}, "2", "LSM6DSOX", "LIS3MDL")
     lines += ["", "}  // namespace cal", ""]
     CAL_HEADER.write_text("\n".join(lines))
+
+
+def write_all_headers():
+    write_header(SENSORS["icm"].load(), SENSORS["lsm"].load())
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1419,7 +1548,9 @@ def main():
     d = sub.add_parser("decode", help="decode a .bin log to CSV")
     d.add_argument("log", nargs="+")
     c = sub.add_parser("cal", help="calibrate the accelerometer or magnetometer, or measure the mounting")
-    c.add_argument("sensor", choices=["accel", "mag", "mount"])
+    c.add_argument("what", choices=["accel", "mag", "mount"])
+    c.add_argument("--sensor", choices=list(SENSORS), default="icm",
+                   help="accel/mag: icm = ICM-20948 and its AK09916 (default), lsm = LSM6DSOX and LIS3MDL")
     c.add_argument("--log", help="fit from this recording instead of recording now")
     c.add_argument("-s", "--seconds", type=float, default=90, help="mag: longest recording (default 90)")
     h = sub.add_parser("header", help="regenerate src/calibration_data.hpp from the JSON")
@@ -1438,13 +1569,13 @@ def main():
         for p in args.log:
             decode(p)
     elif args.cmd == "cal":
-        if args.sensor == "mount" and not args.log:
+        if args.what == "mount" and not args.log:
             sys.exit("cal mount fits a recording: record one first (see README), then pass --log")
-        {"accel": cal_accel, "mag": cal_mag, "mount": cal_mount}[args.sensor](args)
+        {"accel": cal_accel, "mag": cal_mag, "mount": cal_mount}[args.what](args)
     elif args.cmd == "view":
         cmd_view(args)
     elif args.cmd == "header":
-        write_header(json.loads(CAL_JSON.read_text()))
+        write_all_headers()
         print(f"wrote {CAL_HEADER.relative_to(ROOT)}")
 
 

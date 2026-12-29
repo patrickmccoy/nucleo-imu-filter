@@ -33,6 +33,7 @@ add_executable(host_tests
     test_icm20948.cpp
     test_bmp388.cpp
     test_lsm6dsox_lis3mdl.cpp
+    test_sample_check.cpp
     fakes/fake_i2c.cpp
     ${REPO}/src/drivers/icm20948.cpp
     ${REPO}/src/drivers/bmp388.cpp

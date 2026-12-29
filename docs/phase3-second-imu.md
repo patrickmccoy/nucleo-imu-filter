@@ -107,7 +107,10 @@ handled, it had 1,985 bus errors and 75 corrupt samples (a byte read as zero), w
 LSM6DSOX and BMP388 on the same wires had none, and at rest it was clean again. The fault is
 between the shared bus and the ICM-20948's own pins (a solder joint from the rework, or its header
 in the breadboard). `cal mount` reads a pose from the median of each still stretch, so those
-samples did not shift it.
+samples did not shift it. Reflowing its joints and reseating it reduced the errors but did not end
+them: pressing on the breakout still drops it off the bus. A replacement (Adafruit's ICM-20948
+board) is on order; until then the firmware rejects implausible samples from either IMU (see the
+README), and the second IMU no longer waits for bus windows when the ICM-20948 stops sampling.
 
 ## Plan
 
@@ -120,9 +123,12 @@ samples did not shift it.
 4. **Mountings, measured.** Done: `cal mount` on one recording (level, nose up, right side down)
    gives each chip's forward, right and down axes from gravity, for both IMUs at once (see
    [Mountings](#mountings)).
-5. **Calibration.** Boot gyro bias, the six-position accelerometer calibration and the magnetometer
-   ellipsoid fit for the new sensors, with a `--sensor` option on `cal` and one calibration file per
-   sensor. Both magnetometers share the breadboard's iron, so both are calibrated in place.
+5. **Calibration.** Boot gyro bias (done), the six-position accelerometer calibration and the
+   magnetometer ellipsoid fit for the new sensors: `cal accel --sensor lsm` and
+   `cal mag --sensor lsm`, into `calibration/lsm6dsox.json`. The magnetometer fit checks the dip
+   angle against the LSM6DSOX's gravity, which confirms the LIS3MDL shares its axes. Both
+   magnetometers share the breadboard's iron, so both are calibrated in place. The ICM-20948's
+   calibration waits for its replacement (see below).
 6. **Comparison.** Noise and bias stability at rest (a long still log and Allan deviation), bias
    against temperature, then new reference logs with both sensors running, replayed through the
    attitude and altitude benchmarks once per IMU. Results go on a page next to

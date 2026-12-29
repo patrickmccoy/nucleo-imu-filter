@@ -56,6 +56,10 @@ constexpr uint8_t kAkContinuous100Hz = 0x08;
 constexpr uint8_t kAkSoftReset = 0x01;
 constexpr uint8_t kAkSt1Drdy = 1U << 0;
 constexpr uint8_t kAkSt2Hofl = 1U << 3;
+// Bits the AK09916 reads as 0 (checked on this chip): ST1 has only DRDY and DOR. In ST2, bits
+// 4-6 change from sample to sample, so only bits 0-2 are checked.
+constexpr uint8_t kAkSt1Reserved = 0xFC;
+constexpr uint8_t kAkSt2Reserved = 0x07;
 
 constexpr std::size_t kBurstLen = 14 + 9;
 
@@ -77,6 +81,7 @@ const char* Icm20948::to_string(Error e) {
         case Error::MagNotFound: return "AK09916 magnetometer not found";
         case Error::MagWrongId: return "AK09916 WIA2 mismatch";
         case Error::BadConfig: return "rate_divider must be 0..7";
+        case Error::BadData: return "corrupt sample (magnetometer status bits)";
     }
     return "?";
 }
@@ -222,6 +227,11 @@ Icm20948::Error Icm20948::read(uint32_t t_us, Sample& out) {
         return Error::Bus;
     }
 
+    const uint8_t* mag = &buf[14];
+    if ((mag[0] & kAkSt1Reserved) != 0 || (mag[8] & kAkSt2Reserved) != 0) {
+        return Error::BadData;
+    }
+
     out.t_us = t_us;
     for (int i = 0; i < 3; ++i) {
         out.accel_raw[i] = be16(&buf[2 * i]);
@@ -232,7 +242,6 @@ Icm20948::Error Icm20948::read(uint32_t t_us, Sample& out) {
     out.temp_raw = be16(&buf[12]);
     out.temp_c = static_cast<float>(out.temp_raw) * kTempScale + kTempOffset;
 
-    const uint8_t* mag = &buf[14];
     const std::array<int16_t, 3> raw{le16(&mag[1]), le16(&mag[3]), le16(&mag[5])};
     out.mag_new = (mag[0] & kAkSt1Drdy) != 0 && raw != last_mag_raw_;
     out.mag_overflow = (mag[8] & kAkSt2Hofl) != 0;

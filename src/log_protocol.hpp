@@ -18,10 +18,11 @@
 
 namespace logproto {
 
-inline constexpr uint8_t kProtocolVersion = 7;  // 3: filter id in Attitude frames; 4: uncertainties;
+inline constexpr uint8_t kProtocolVersion = 8;  // 3: filter id in Attitude frames; 4: uncertainties;
                                                 // 5: Baro frames, baro counters in Stats;
                                                 // 6: Altitude frames;
-                                                // 7: second IMU (Imu2, Mag2, Info2, Stats2)
+                                                // 7: second IMU (Imu2, Mag2, Info2, Stats2);
+                                                // 8: rejected-sample counts in Stats and Stats2
 
 enum class FrameType : uint8_t {
     Imu = 0x01,    // every accel/gyro sample
@@ -116,6 +117,7 @@ struct StatsPayload {
     uint32_t uart_dropped;    // bytes dropped since boot because the transmit buffer was full
     uint32_t baro_samples;    // protocol 5
     uint32_t baro_errors;     // failed barometer reads
+    uint32_t rejected;        // protocol 8: read but implausible, not logged as Imu frames
 };
 // Second IMU (protocol 7). Imu2 and Mag2 frames reuse ImuPayload and MagPayload, in that chip's
 // own axes and counts.
@@ -142,6 +144,7 @@ struct Stats2Payload {
     uint32_t bus_errors;
     uint32_t int_glitches;
     uint32_t mag_overruns;
+    uint32_t rejected;        // protocol 8
 };
 #pragma pack(pop)
 
@@ -167,12 +170,12 @@ static_assert(sizeof(MagPayload) == 11);
 static_assert(sizeof(InfoPayload) == 40);
 static_assert(sizeof(AttitudePayload) == 52);
 static_assert(sizeof(AttitudePayload) <= kMaxPayload);
-static_assert(sizeof(StatsPayload) == 36);
+static_assert(sizeof(StatsPayload) == 40);
 static_assert(sizeof(BaroPayload) == 12);
 static_assert(sizeof(AltitudePayload) == 32);
 static_assert(sizeof(InfoPayload) <= kMaxPayload);
 static_assert(sizeof(Info2Payload) == 44);
-static_assert(sizeof(Stats2Payload) == 28);
+static_assert(sizeof(Stats2Payload) == 32);
 
 inline uint16_t crc16(const uint8_t* data, std::size_t len, uint16_t crc = 0xFFFF) {
     for (std::size_t i = 0; i < len; ++i) {

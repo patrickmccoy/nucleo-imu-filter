@@ -5,6 +5,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <memory>
+#include <string>
+#include <utility>
 
 #include "drivers/icm20948.hpp"
 #include "fakes/fake_chips.hpp"
@@ -193,4 +195,21 @@ TEST_CASE("ICM-20948: a failed read is reported, and the next read selects the b
     const int before = r.bus.transfers();
     CHECK(r.drv.read(3, s) == Icm20948::Error::None);
     CHECK(r.bus.transfers() == before + 1);
+}
+
+TEST_CASE("ICM-20948: a burst with impossible magnetometer status bits is corrupt") {
+    Rig r;
+    REQUIRE(r.drv.init(Icm20948::Config{}) == Icm20948::Error::None);
+    Icm20948::Sample s{};
+    // ST2 bits 4-6 change from sample to sample on the real chip, and HOFL is bit 3: all fine.
+    for (const uint8_t st2 : {0x00, 0x10, 0x50, 0x70, 0x08}) {
+        r.icm->set_data({}, {}, 0, {1, 2, 3}, 0x01, st2);
+        CHECK(r.drv.read(1, s) == Icm20948::Error::None);
+    }
+    // ST1 has only DRDY and DOR; ST2 bits 0-2 always read 0.
+    for (const auto& [st1, st2] : {std::pair<uint8_t, uint8_t>{0x04, 0x00}, {0x81, 0x00}, {0x01, 0x01}, {0x01, 0x04}}) {
+        r.icm->set_data({}, {}, 0, {1, 2, 3}, st1, st2);
+        CHECK(r.drv.read(2, s) == Icm20948::Error::BadData);
+    }
+    CHECK(std::string(Icm20948::to_string(Icm20948::Error::BadData)).find("corrupt") != std::string::npos);
 }

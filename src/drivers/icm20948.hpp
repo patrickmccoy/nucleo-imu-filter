@@ -39,6 +39,8 @@ public:
         MagNotFound,     // AK09916 did not answer in bypass mode
         MagWrongId,      // AK09916 WIA2 is not 0x09
         BadConfig,       // rate_divider out of range
+        BadData,         // read without a bus error, but the magnetometer status bytes in it
+                         // have bits set that read 0: the transfer was corrupted
     };
 
     struct Sample {

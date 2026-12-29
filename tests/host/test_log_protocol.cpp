@@ -160,7 +160,7 @@ std::vector<uint8_t> golden_log() {
                         kAltFlagInitialized | kAltFlagAtRest, 0, 800};
     add(frame_of(FrameType::Altitude, alt));
 
-    StatsPayload stats{1'005'334, 562, 98, 0, 0, 0, 0, 49, 0};
+    StatsPayload stats{1'005'334, 562, 98, 0, 0, 0, 0, 49, 0, 7};
     add(frame_of(FrameType::Stats, stats));
 
     // The second IMU (protocol 7): scales, two samples, a magnetometer sample, counters.
@@ -183,7 +183,7 @@ std::vector<uint8_t> golden_log() {
     }
     MagPayload mag2{1'002'904, {684, -6842, 0}, kMagFlagOverflow};
     add(frame_of(FrameType::Mag2, mag2));
-    Stats2Payload stats2{1'005'334, 405, 79, 1, 2, 0, 3};
+    Stats2Payload stats2{1'005'334, 405, 79, 1, 2, 0, 3, 4};
     add(frame_of(FrameType::Stats2, stats2));
 
     const char text[] = "hello from the board";

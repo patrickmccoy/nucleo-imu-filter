@@ -71,7 +71,7 @@ def test_decoder_handles_byte_by_byte_input(imu):
 def test_golden_log_decodes(imu, golden):
     log = imu.read_log(golden)
     info = log["info"]
-    assert info.version == 7 and info.version in imu.PROTOCOL_VERSIONS
+    assert info.version == 8 and info.version in imu.PROTOCOL_VERSIONS
     assert info.imu_id == 1 and info.baro_id == 1 and info.gyro_bias_valid
     assert info.rate_hz == pytest.approx(562.5)
     assert info.accel_scale == pytest.approx(9.80665 / 8192)
@@ -96,7 +96,7 @@ def test_golden_log_decodes(imu, golden):
     assert alt[1:7] == pytest.approx([0.25, -0.01, 0.06, 0.3, 0.02, 0.003])
     assert int(alt[7]) == 3  # initialized | at rest
 
-    assert log["stats"][0][1] == 562
+    assert log["stats"][0][1] == 562 and log["stats"][0][9] == 7  # rejected
     assert log["texts"] == ["hello from the board"]
     assert log["frames"] == 16  # Info, 4 IMU, Mag, Baro, Attitude, Altitude, Stats, Info2, 2 Imu2, Mag2, Stats2, Text
 
@@ -110,7 +110,7 @@ def test_golden_log_decodes(imu, golden):
     assert log["gyro2"][1, 1] == pytest.approx(-17.5e-3 * np.pi / 180, rel=1e-6)
     assert log["mag2"][0] == pytest.approx([684 * 100 / 6842, -100.0, 0.0], rel=1e-5)
     assert log["mag2_overrun"][0]
-    assert list(log["stats2"][0][1:]) == [405, 79, 1, 2, 0, 3]
+    assert list(log["stats2"][0][1:]) == [405, 79, 1, 2, 0, 3, 4]
     assert log["bad_frames"] == 1
 
 
@@ -129,10 +129,11 @@ def test_decode_writes_csvs(imu, golden, tmp_path):
     imu_csv = np.genfromtxt(tmp_path / "golden_log_imu.csv", delimiter=",", names=True)
     assert len(imu_csv) == 4
     meta = json.loads((tmp_path / "golden_log.json").read_text())
-    assert meta["protocol_version"] == 7
+    assert meta["protocol_version"] == 8
     assert meta["imu2"]["imu"] == "LSM6DSOX"
     summary = meta["summary"]
     assert summary["imu2_samples"] == 2 and summary["imu2_board_bus_errors"] == 2
+    assert summary["board_rejected"] == 7 and summary["imu2_board_rejected"] == 4
     assert meta["baro"] == "BMP388"
     # Calibrated IMU: the board's gyro bias removed, then rotated (gyro chip (x, -1, 2) counts).
     imu_cal = np.genfromtxt(tmp_path / "golden_log_imu_cal.csv", delimiter=",", names=True)
@@ -149,7 +150,8 @@ def test_older_payload_versions(imu):
     att2 = imu.ATT2_FMT.pack(*([1] + [0.0] * 7 + [1, 0, 100]))
     assert imu.unpack_attitude(att2)[11] == 0
     assert imu.unpack_attitude(b"\x00" * 5) is None
-    assert imu.unpack_stats(imu.STATS4_FMT.pack(*range(7)))[-2:] == (0, 0)
+    assert imu.unpack_stats(imu.STATS4_FMT.pack(*range(7)))[-3:] == (0, 0, 0)
+    assert imu.unpack_stats(imu.STATS5_FMT.pack(*range(9))) == tuple(range(9)) + (0,)
     assert imu.unpack_stats(b"") is None
 
 
@@ -219,10 +221,12 @@ def test_fmt_float_literals(imu):
 
 
 def test_committed_header_matches_the_calibration_json(imu, tmp_path, monkeypatch):
-    """src/calibration_data.hpp must be what tools/imu.py generates from calibration/icm20948.json."""
+    """src/calibration_data.hpp must be what tools/imu.py generates from calibration/icm20948.json
+    and calibration/lsm6dsox.json."""
     out = tmp_path / "calibration_data.hpp"
     monkeypatch.setattr(imu, "CAL_HEADER", out)
-    imu.write_header(json.loads((ROOT / "calibration" / "icm20948.json").read_text()))
+    imu.write_header(json.loads((ROOT / "calibration" / "icm20948.json").read_text()),
+                     json.loads((ROOT / "calibration" / "lsm6dsox.json").read_text()))
     assert out.read_text() == (ROOT / "src" / "calibration_data.hpp").read_text()
 
 
@@ -233,6 +237,9 @@ def test_header_without_calibration(imu, tmp_path, monkeypatch):
     text = out.read_text()
     assert "inline constexpr AccelCalibration kAccel{};" in text
     assert "inline constexpr MagCalibration kMag{};" in text
+    assert "inline constexpr AccelCalibration kAccel2{};" in text  # the second IMU
+    assert "inline constexpr MagCalibration kMag2{};" in text
+    assert "kChipToBody2" in text
     assert "Vec3{1.0f, 0.0f, 0.0f}" in text  # identity mounting
 
 
@@ -323,3 +330,62 @@ def test_mount_poses_accepts_hand_held_poses_with_corrupt_samples(imu):
     assert nu == pytest.approx(nose, abs=0.05) and rd == pytest.approx(right, abs=0.05)
     _, snapped, _, _ = imu.mount_from_poses(lv, nu, rd)
     assert np.array_equal(snapped, S)
+
+
+# --- second IMU calibration (--sensor lsm) --------------------------------------------------
+
+def test_sensor_table_reads_each_imu_from_a_log(imu, golden):
+    log = imu.read_log(golden)
+    icm, lsm = imu.SENSORS["icm"], imu.SENSORS["lsm"]
+    assert icm.info(log) is log["info"] and lsm.info(log) is log["info2"]
+    assert icm.accel(log)[0] is log["accel"] and lsm.accel(log)[0] is log["accel2"]
+    # The AK09916's flag is an overflow (sample dropped); the LIS3MDL's an overrun (sample kept).
+    m, _ = lsm.mag_samples(log)
+    assert len(m) == len(log["mag2"]) and log["mag2_overrun"].any()
+    m, _ = icm.mag_samples(log)
+    assert len(m) == int((~log["mag_overflow"]).sum())
+
+
+def test_decode_writes_the_second_imus_calibrated_csvs(imu, golden, tmp_path):
+    ident = {"accel": {"bias_mps2": [0, 0, 0], "scale": [1, 1, 1]},
+             "mag": {"hard_iron_uT": [0, 0, 0], "soft_iron": np.eye(3).tolist()}}
+    cal2 = dict(ident, mount={"chip_to_body": [[1, 0, 0], [0, -1, 0], [0, 0, -1]], "note": "test"})
+    (tmp_path / "c1.json").write_text(json.dumps(ident))
+    (tmp_path / "c2.json").write_text(json.dumps(cal2))
+    imu.decode(golden, quiet=True, cal_path=tmp_path / "c1.json", cal2_path=tmp_path / "c2.json", out_dir=tmp_path)
+    acc = np.atleast_1d(np.genfromtxt(tmp_path / "golden_log_imu2_cal.csv", delimiter=",", names=True))
+    log = imu.read_log(golden)
+    assert acc["az_mps2"][0] == pytest.approx(-log["accel2"][0, 2], rel=1e-5)  # chip +Z up -> body down
+    mag = np.atleast_1d(np.genfromtxt(tmp_path / "golden_log_mag2_cal.csv", delimiter=",", names=True))
+    assert mag["my_uT"][0] == pytest.approx(-log["mag2"][0, 1], rel=1e-5)
+    meta = json.loads((tmp_path / "golden_log.json").read_text())
+    assert meta["calibration_file2"]["mount"]["note"] == "test"
+
+
+def dip_data(rng, mag_axes=np.eye(3), n=2000):
+    """A field with a 64 deg dip seen in many orientations, by an accelerometer and a
+    magnetometer whose axes are mag_axes relative to the accelerometer's."""
+    dip = np.radians(64)
+    field = 48 * np.array([np.cos(dip), 0, np.sin(dip)])  # world NED: north and down
+    up = np.array([0, 0, -9.80665])  # specific force at rest, world frame
+    q = rng.normal(size=(n, 4))
+    q /= np.linalg.norm(q, axis=1, keepdims=True)
+    accel, mag = [], []
+    for w, x, y, z in q:
+        R = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+                      [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+                      [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
+        accel.append(R.T @ up)
+        mag.append(mag_axes @ (R.T @ field))
+    t = np.arange(n, dtype=np.int64) * 10000
+    return np.array(mag), t, np.array(accel), t
+
+
+def test_dip_check_confirms_matching_axes_and_flags_mismatched_ones(imu):
+    rng = np.random.default_rng(3)
+    med, spread = imu.dip_check(*dip_data(rng), imu.SENSORS["lsm"], quiet=True)
+    assert med == pytest.approx(64, abs=0.1) and spread < 0.1
+    turned = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])  # magnetometer turned 90 deg about z
+    _, spread = imu.dip_check(*dip_data(rng, turned), imu.SENSORS["lsm"], quiet=True)
+    assert spread > 8
+    assert imu.dip_check(np.zeros((0, 3)), [], np.zeros((0, 3)), [], imu.SENSORS["lsm"]) is None

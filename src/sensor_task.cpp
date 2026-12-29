@@ -14,6 +14,7 @@
 #include "fusion/altitude/vertical_kf.hpp"
 #include "fusion/attitude/mekf.hpp"
 #include "log_protocol.hpp"
+#include "sample_check.hpp"
 #include "task.h"
 #include "telemetry.hpp"
 
@@ -85,6 +86,7 @@ struct Stats {
     uint32_t mag_samples = 0;
     uint32_t missed = 0;
     uint32_t bus_errors = 0;
+    uint32_t rejected = 0;  // read, but implausible (sample_check, or corrupt status bytes)
     uint32_t mag_overflows = 0;
     uint32_t read_cycles_sum = 0;
     uint32_t read_cycles_max = 0;
@@ -342,6 +344,11 @@ void sensor_task(void*) {
 
     const uint32_t print_every = static_cast<uint32_t>(imu.output_rate_hz() / 10.0f + 0.5f);  // ~10 Hz
     drivers::Icm20948::Sample s{};
+    sample_check::SpikeFilter spikes{[] {
+        sample_check::Limits l;
+        l.max_temp_step_c = sample_check::kIcm20948TempStepC;
+        return l;
+    }()};
     cal::Vec3 mag{};
     GyroBias gyro_bias;
     gyro_bias.start(imu.output_rate_hz());
@@ -360,6 +367,7 @@ void sensor_task(void*) {
         if (edges == 0) {
             console::print("no data-ready interrupt for 100 ms: check ICM-20948 INT -> D7 (PA8)\n");
             have_last = false;
+            spikes.reset();
             continue;
         }
         st.missed += edges - 1;
@@ -369,6 +377,11 @@ void sensor_task(void*) {
         const auto err = imu.read(t_us, s);
         const uint32_t read_cycles = bsp::cycles::now() - c0;
 
+        if (err == drivers::Icm20948::Error::BadData) {
+            ++st.rejected;  // the transfer completed but was corrupted
+            imu2_bus_window(t_us, icm_period_us);  // the bus is quiet all the same
+            continue;
+        }
         if (err != drivers::Icm20948::Error::None) {
             ++st.bus_errors;
             if (++consecutive_errors >= kMaxConsecutiveErrors) {
@@ -381,10 +394,17 @@ void sensor_task(void*) {
                 bsp::imu_int::enable(true);
                 consecutive_errors = 0;
                 have_last = false;
+                spikes.reset();
             }
             continue;
         }
         consecutive_errors = 0;
+        // Implausible samples go nowhere: not to the log, the filters or the gyro bias estimate.
+        if (!sample_check::accepted(spikes.check(s.accel_mps2, s.gyro_rps, s.temp_c))) {
+            ++st.rejected;
+            imu2_bus_window(t_us, icm_period_us);
+            continue;
+        }
 
         ++st.samples;
         st.read_cycles_sum += read_cycles;
@@ -530,6 +550,7 @@ void sensor_task(void*) {
                 p.uart_dropped = bsp::uart::dropped_bytes();
                 p.baro_samples = bst.samples;
                 p.baro_errors = bst.errors;
+                p.rejected = st.rejected;
                 (void)telemetry::send(logproto::FrameType::Stats, &p, sizeof p);
                 send_info(imu, gyro_bias);
             } else {
@@ -546,10 +567,11 @@ void sensor_task(void*) {
                                    static_cast<unsigned long>(bsp::cycles::to_us(fst_vkf.imu_cycles_max)),
                                    static_cast<unsigned long>(bsp::cycles::to_us(fst_vkf.mag_cycles_max)));
                 }
-                console::print("-- imu %.1f Hz | mag %.1f Hz | missed %lu | bus errors %lu | mag overflow %lu | "
-                               "INT glitches %lu | read %lu us avg, %lu max | dt %lu..%lu us\n",
+                console::print("-- imu %.1f Hz | mag %.1f Hz | missed %lu | bus errors %lu | rejected %lu | "
+                               "mag overflow %lu | INT glitches %lu | read %lu us avg, %lu max | dt %lu..%lu us\n",
                                d(static_cast<float>(st.samples) / secs), d(static_cast<float>(st.mag_samples) / secs),
                                static_cast<unsigned long>(st.missed), static_cast<unsigned long>(st.bus_errors),
+                               static_cast<unsigned long>(st.rejected),
                                static_cast<unsigned long>(st.mag_overflows), static_cast<unsigned long>(glitches),
                                static_cast<unsigned long>(bsp::cycles::to_us(st.read_cycles_sum / (st.samples ? st.samples : 1))),
                                static_cast<unsigned long>(bsp::cycles::to_us(st.read_cycles_max)),
