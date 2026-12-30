@@ -23,6 +23,7 @@ src/log_protocol.hpp; keep the two in step.
 """
 
 import argparse
+import binascii
 import datetime as dt
 import glob
 import json
@@ -146,12 +147,9 @@ def unpack_stats(p):
 
 
 def crc16(data: bytes) -> int:
-    crc = 0xFFFF
-    for b in data:
-        crc ^= b << 8
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
-    return crc
+    """CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF), as the firmware computes it; binascii's C
+    implementation is the same CRC and keeps multi-hour logs quick to decode."""
+    return binascii.crc_hqx(data, 0xFFFF)
 
 
 def cobs_decode(data: bytes):
@@ -364,18 +362,21 @@ def read_log(path):
     """Decodes a raw .bin recording into arrays of SI values (uncalibrated, gyro bias not removed)."""
     dec = FrameDecoder()
     # The recording starts with the "log on" reply; frames start after its delimiter.
-    imu, mag, baro, alt, att, stats, infos, texts = [], [], [], [], [], [], [], []
-    imu2, mag2, stats2, infos2 = [], [], [], []
+    # The high-rate frames are collected as raw bytes and unpacked by numpy at the end, so a
+    # multi-hour log needs a few hundred bytes of memory per second of recording, not kilobytes.
+    imu, mag, baro, imu2, mag2 = bytearray(), bytearray(), bytearray(), bytearray(), bytearray()
+    alt, att, stats, infos, texts = [], [], [], [], []
+    stats2, infos2 = [], []
     att_imu = set()
     with open(path, "rb") as f:
         data = f.read()
     for ftype, p in dec.feed(data):
         if ftype == FT_IMU and len(p) == IMU_FMT.size:
-            imu.append(IMU_FMT.unpack(p))
+            imu += p
         elif ftype == FT_MAG and len(p) == MAG_FMT.size:
-            mag.append(MAG_FMT.unpack(p))
+            mag += p
         elif ftype == FT_BARO and len(p) == BARO_FMT.size:
-            baro.append(BARO_FMT.unpack(p))
+            baro += p
         elif ftype == FT_ALT and len(p) == ALT_FMT.size:
             alt.append(ALT_FMT.unpack(p))
         elif ftype == FT_ATT and unpack_attitude(p) is not None:
@@ -387,9 +388,9 @@ def read_log(path):
         elif ftype == FT_STATS and unpack_stats(p) is not None:
             stats.append(unpack_stats(p))
         elif ftype == FT_IMU2 and len(p) == IMU_FMT.size:
-            imu2.append(IMU_FMT.unpack(p))
+            imu2 += p
         elif ftype == FT_MAG2 and len(p) == MAG_FMT.size:
-            mag2.append(MAG_FMT.unpack(p))
+            mag2 += p
         elif ftype == FT_INFO2 and len(p) == INFO2_FMT.size:
             infos2.append(Info2(p))
         elif ftype == FT_STATS2 and len(p) == STATS2_FMT.size:
@@ -403,9 +404,10 @@ def read_log(path):
     info = infos[0]
     if info.version not in PROTOCOL_VERSIONS:
         sys.exit(f"{path}: protocol version {info.version}, this tool reads {PROTOCOL_VERSIONS}")
-    imu = np.array(imu, dtype=np.int64).reshape(-1, 8)
-    mag = np.array(mag, dtype=np.int64).reshape(-1, 5)
-    baro = np.array(baro, dtype=np.float64).reshape(-1, 3)
+    del data
+    imu = unpack_rows(imu, IMU_DTYPE, np.int64)
+    mag = unpack_rows(mag, MAG_DTYPE, np.int64)
+    baro = unpack_rows(baro, BARO_DTYPE, np.float64)
     out = {
         "info": info,
         "infos": infos,
@@ -429,8 +431,8 @@ def read_log(path):
         "frames": dec.frames,
         "bad_frames": dec.bad,
     }
-    imu2 = np.array(imu2, dtype=np.int64).reshape(-1, 8)
-    mag2 = np.array(mag2, dtype=np.int64).reshape(-1, 5)
+    imu2 = unpack_rows(imu2, IMU_DTYPE, np.int64)
+    mag2 = unpack_rows(mag2, MAG_DTYPE, np.int64)
     i2 = out["info2"]
     if i2 is None and (len(imu2) or len(mag2)):
         sys.exit(f"{path}: second-IMU samples without an Info2 frame")
@@ -444,6 +446,20 @@ def read_log(path):
         "mag2_overrun": (mag2[:, 4] & 1).astype(bool),
     })
     return out
+
+
+# numpy layouts of the fixed-size frames above (little-endian, packed like the struct formats)
+IMU_DTYPE = np.dtype([("t", "<u4")] + [(f"v{i}", "<i2") for i in range(7)])
+MAG_DTYPE = np.dtype([("t", "<u4"), ("x", "<i2"), ("y", "<i2"), ("z", "<i2"), ("flags", "u1")])
+BARO_DTYPE = np.dtype([("t", "<u4"), ("p", "<f4"), ("c", "<f4")])
+assert IMU_DTYPE.itemsize == IMU_FMT.size and MAG_DTYPE.itemsize == MAG_FMT.size
+assert BARO_DTYPE.itemsize == BARO_FMT.size
+
+
+def unpack_rows(buf, dtype, out_type):
+    """Concatenated payloads of one frame type -> 2-D array, one row per frame."""
+    rec = np.frombuffer(bytes(buf), dtype=dtype)
+    return np.stack([rec[n].astype(out_type) for n in dtype.names], axis=1).reshape(-1, len(dtype.names))
 
 
 def unwrap_us(t):
@@ -1353,7 +1369,10 @@ def cmd_record(args):
             ignore_interrupts()
             link.close()
     print()
-    decode(path)
+    if args.no_decode:
+        print(f"saved {path}; decode it later with: uv run tools/imu.py decode {path}")
+    else:
+        decode(path)
 
 
 class LiveFeed:
@@ -1556,6 +1575,8 @@ def main():
     r = sub.add_parser("record", help="record a binary log and decode it")
     r.add_argument("-s", "--seconds", type=float, default=0, help="stop after this long (default: Ctrl-C)")
     r.add_argument("-o", "--out", help="output .bin path (default: logs/log_<time>.bin)")
+    r.add_argument("--no-decode", action="store_true",
+                   help="only save the .bin (for multi-hour logs, whose CSVs run to gigabytes)")
     d = sub.add_parser("decode", help="decode a .bin log to CSV")
     d.add_argument("log", nargs="+")
     c = sub.add_parser("cal", help="calibrate the accelerometer or magnetometer, or measure the mounting")

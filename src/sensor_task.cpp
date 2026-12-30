@@ -57,6 +57,7 @@ constexpr uint8_t kRateDivider = kFastBus ? 1 : 4;  // 562.5 Hz : 225 Hz
 constexpr float kRadToDeg = 180.0f / 3.14159265358979f;
 constexpr uint32_t kStatsPeriodUs = 1'000'000;
 constexpr uint32_t kMaxConsecutiveErrors = 10;
+constexpr uint32_t kSilentWaitsBeforeReinit = 10;  // 1 s without data-ready: reset the ICM-20948
 constexpr float kGyroBiasWindowS = 2.0f;
 constexpr uint32_t kGyroBiasMaxTries = 5;   // windows before giving up (10 s)
 constexpr float kMagRateWarnHz = 110.0f;    // the AK09916 runs at 100 Hz; more means duplicates
@@ -240,15 +241,35 @@ void sensor_task(void*) {
     uint32_t last_t_us = 0;
     bool have_last = false;
     uint32_t consecutive_errors = 0;
+    uint32_t silent_waits = 0;  // 100 ms waits in a row without a data-ready pulse
 
     for (;;) {
         const uint32_t edges = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
         if (edges == 0) {
-            console::print("no data-ready interrupt for 100 ms: check ICM-20948 INT -> D7 (PA8)\n");
             have_last = false;
             spikes.reset();
+            if (++silent_waits == 1) {
+                console::print("no data-ready interrupt for 100 ms: check ICM-20948 INT -> D7 (PA8)\n");
+            }
+            // The chip has been seen to stop on its own after an hour or more (the breakout's
+            // marginal connection): reset and reconfigure it rather than wait for ever, so a long
+            // log loses a second of ICM-20948 data instead of everything after the stop.
+            if (silent_waits >= kSilentWaitsBeforeReinit) {
+                console::print("ICM-20948: no data-ready for %lu ms; re-initialising\n",
+                               static_cast<unsigned long>(silent_waits * 100));
+                bsp::imu_int::enable(false);
+                bsp::i2c::init(kI2cSpeed);
+                init_until_ok(imu, cfg);
+                bsp::imu_int::enable(true);
+                silent_waits = 0;
+                consecutive_errors = 0;
+            }
             continue;
         }
+        if (silent_waits >= 1) {
+            console::print("ICM-20948 data-ready back after %lu ms\n", static_cast<unsigned long>(silent_waits * 100));
+        }
+        silent_waits = 0;
         st.missed += edges - 1;
         const uint32_t t_us = g_edge_us;
 
