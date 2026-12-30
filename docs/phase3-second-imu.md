@@ -138,7 +138,11 @@ README), and the second IMU no longer waits for bus windows when the ICM-20948 s
 6. **Comparison.** Noise and bias stability at rest (a long still log and Allan deviation), bias
    against temperature, then new reference logs with both sensors running, replayed through the
    attitude and altitude benchmarks once per IMU. Results go on a page next to
-   [filter-results.md](filter-results.md).
+   [filter-results.md](filter-results.md). The noise half has its page,
+   [imu-noise.md](imu-noise.md), and `tools/noise.py`. The first attempt at its long still log
+   showed the ICM-20948 dropping to a quarter of its rate, and later stopping, amid bus errors from
+   its marginal connection; the firmware now re-initialises it when it runs under 90 % of its rate
+   for a second or sends nothing for 1 s.
 7. **Decide how to use it.** For now the filters run on the LSM6DSOX and LIS3MDL
    (`fusion_task::kSource`), since the ICM-20948 drops off the bus when handled and its calibration
    is stale. The filters moved into their own task, so either IMU can feed them; a 10 s log

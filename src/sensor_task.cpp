@@ -58,6 +58,7 @@ constexpr float kRadToDeg = 180.0f / 3.14159265358979f;
 constexpr uint32_t kStatsPeriodUs = 1'000'000;
 constexpr uint32_t kMaxConsecutiveErrors = 10;
 constexpr uint32_t kSilentWaitsBeforeReinit = 10;  // 1 s without data-ready: reset the ICM-20948
+constexpr float kLowRateFraction = 0.9f;  // under 90 % of the samples due in a second: reset it too
 constexpr float kGyroBiasWindowS = 2.0f;
 constexpr uint32_t kGyroBiasMaxTries = 5;   // windows before giving up (10 s)
 constexpr float kMagRateWarnHz = 110.0f;    // the AK09916 runs at 100 Hz; more means duplicates
@@ -242,6 +243,8 @@ void sensor_task(void*) {
     bool have_last = false;
     uint32_t consecutive_errors = 0;
     uint32_t silent_waits = 0;  // 100 ms waits in a row without a data-ready pulse
+    bool restart_stats = false;  // set by a re-init: start the next stats period afresh
+    uint32_t rate_check_grace = 0;  // stats periods left before the rate check applies again
 
     for (;;) {
         const uint32_t edges = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
@@ -261,6 +264,7 @@ void sensor_task(void*) {
                 bsp::i2c::init(kI2cSpeed);
                 init_until_ok(imu, cfg);
                 bsp::imu_int::enable(true);
+                restart_stats = true;
                 silent_waits = 0;
                 consecutive_errors = 0;
             }
@@ -292,6 +296,7 @@ void sensor_task(void*) {
                 bsp::i2c::init(kI2cSpeed);
                 init_until_ok(imu, cfg);
                 bsp::imu_int::enable(true);
+                restart_stats = true;
                 consecutive_errors = 0;
                 have_last = false;
                 spikes.reset();
@@ -387,6 +392,13 @@ void sensor_task(void*) {
         }
         was_logging = logging;
 
+        if (restart_stats) {
+            stats_start_us = t_us;
+            restart_stats = false;
+            // The chip delivers ~15 % short for its first second or so after a reset: don't
+            // count that as the slow state, or every re-init would trigger the next.
+            rate_check_grace = 2;
+        }
         const uint32_t elapsed_us = t_us - stats_start_us;
         if (elapsed_us >= kStatsPeriodUs) {
             const float secs = static_cast<float>(elapsed_us) * 1e-6f;
@@ -438,9 +450,28 @@ void sensor_task(void*) {
                                    static_cast<unsigned long>(bst.errors));
                 }
             }
+            // Fewer than 90 % of the samples due: the chip has been seen to drop to a quarter of
+            // its rate (every 4th data-ready pulse) amid bus errors, which a corrupted transfer
+            // changing a register would explain. Reset and reconfigure it, as when it stops.
+            const float due = imu.output_rate_hz() * secs;
+            const bool slow = rate_check_grace == 0 && static_cast<float>(st.samples) < kLowRateFraction * due;
+            rate_check_grace = rate_check_grace > 0 ? rate_check_grace - 1 : 0;
+            const uint32_t got = st.samples;
             bst = BaroStats{};
             st = Stats{};
             stats_start_us = t_us;
+            if (slow) {
+                console::print("ICM-20948: %lu of %lu samples in %.1f s; re-initialising\n",
+                               static_cast<unsigned long>(got), static_cast<unsigned long>(due), d(secs));
+                bsp::imu_int::enable(false);
+                bsp::i2c::init(kI2cSpeed);
+                init_until_ok(imu, cfg);
+                bsp::imu_int::enable(true);
+                consecutive_errors = 0;
+                have_last = false;
+                spikes.reset();
+                restart_stats = true;  // the next period starts at the first sample after the re-init
+            }
         }
     }
 }

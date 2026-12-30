@@ -98,8 +98,9 @@ data-ready interrupt and prints accel, gyro and magnetometer readings at 10 Hz p
 health line every second. The breakout's own pull-ups are too weak for 400 kHz; without the extra
 resistors, set `kFastBus = false` in `src/sensor_task.cpp` for 100 kHz and 225 Hz. An untwisted INT
 wire picks up false edges from the I2C lines; they are filtered and counted as `INT glitches`.
-If the data-ready pulses stop for 1 s, the firmware resets and reconfigures the ICM-20948 and
-says so on the console; the current breakout has been seen to stop on its own after an hour or more.
+If the data-ready pulses stop for 1 s, or it delivers under 90 % of its samples in a second, the
+firmware resets and reconfigures the ICM-20948 and says so on the console. The current breakout
+has been seen to stop on its own, and to drop to a quarter of its rate amid bus errors.
 
 Both IMUs' samples pass a plausibility check (`src/sample_check.hpp`) before they are logged or
 reach the filters and the gyro bias estimate; rejected samples are counted as `rejected`. A

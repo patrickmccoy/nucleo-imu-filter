@@ -24,3 +24,8 @@ def imu():
 @pytest.fixture(scope="session")
 def golden():
     return ROOT / "tests" / "data" / "golden_log.bin"
+
+
+@pytest.fixture(scope="session")
+def noise():
+    return _load("noise_tool", ROOT / "tools" / "noise.py")
