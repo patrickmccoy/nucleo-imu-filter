@@ -28,11 +28,20 @@ inline constexpr Mat3 kChipToBody{Vec3{0.0f, -1.0f, 0.0f},
 
 // Second IMU: LSM6DSOX accelerometer and gyro, LIS3MDL magnetometer, in the LSM6DSOX's axes.
 
-// LSM6DSOX accelerometer: not calibrated
-inline constexpr AccelCalibration kAccel2{};
+// LSM6DSOX accelerometer: 9 poses, residual 1.97 mg RMS (accel_lsm_20261230_050859.bin, 2026-12-30)
+inline constexpr AccelCalibration kAccel2{
+    Vec3{-0.1010957f, 0.04297764f, 0.1198373f},
+    Vec3{0.9970982f, 0.9886569f, 0.9948694f},
+};
 
-// LIS3MDL magnetometer: not calibrated
-inline constexpr MagCalibration kMag2{};
+// LIS3MDL magnetometer: 7284 samples, |m| spread 1.63% (mag_lsm_20261230_051520.bin, 2026-12-30)
+inline constexpr MagCalibration kMag2{
+    Vec3{0.4303449f, 59.87246f, -48.61251f},
+    Mat3{Vec3{0.9914615f, 0.02309986f, 0.001036155f},
+          Vec3{0.02309986f, 1.075907f, 0.01064821f},
+          Vec3{0.001036155f, 0.01064821f, 0.9380279f}},
+    48.02317f,
+};
 
 // LSM6DSOX mounting: chip axes -> body axes (FRD). forward (body x) is chip +X, right (body y) is chip -Y, down (body z) is chip -Z. Measured with cal mount (mount.bin, 2026-12-28).
 inline constexpr Mat3 kChipToBody2{Vec3{1.0f, 0.0f, 0.0f},

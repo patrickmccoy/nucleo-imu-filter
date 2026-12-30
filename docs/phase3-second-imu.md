@@ -126,7 +126,13 @@ README), and the second IMU no longer waits for bus windows when the ICM-20948 s
 5. **Calibration.** Boot gyro bias (done), the six-position accelerometer calibration and the
    magnetometer ellipsoid fit for the new sensors: `cal accel --sensor lsm` and
    `cal mag --sensor lsm`, into `calibration/lsm6dsox.json`. The magnetometer fit checks the dip
-   angle against the LSM6DSOX's gravity, which confirms the LIS3MDL shares its axes. Both
+   angle against the LSM6DSOX's gravity, which confirms the LIS3MDL shares its axes. Done for
+   the second IMU: accelerometer residual 2.0 mg RMS over 9 poses (bias under 0.12 m/s², scale
+   within 1.2 %); magnetometer field 48.0 µT with a 1.63 % spread after the fit and the dip
+   angle within 1.8° across orientations (19 of 26 directions covered). The ICM-20948's fit
+   before the flip gave 47.9 µT and a 63.6° dip, against 63.4° here, so the two magnetometers
+   agree. At rest on the desk afterwards the LSM6DSOX reads |a| 9.80 m/s² and the LIS3MDL
+   52.7 µT, the desk's own distortion. Both
    magnetometers share the breadboard's iron, so both are calibrated in place. The ICM-20948's
    calibration waits for its replacement (see below).
 6. **Comparison.** Noise and bias stability at rest (a long still log and Allan deviation), bias
