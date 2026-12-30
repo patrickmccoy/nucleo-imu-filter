@@ -71,7 +71,7 @@ def test_decoder_handles_byte_by_byte_input(imu):
 def test_golden_log_decodes(imu, golden):
     log = imu.read_log(golden)
     info = log["info"]
-    assert info.version == 8 and info.version in imu.PROTOCOL_VERSIONS
+    assert info.version == 9 and info.version in imu.PROTOCOL_VERSIONS
     assert info.imu_id == 1 and info.baro_id == 1 and info.gyro_bias_valid
     assert info.rate_hz == pytest.approx(562.5)
     assert info.accel_scale == pytest.approx(9.80665 / 8192)
@@ -129,11 +129,12 @@ def test_decode_writes_csvs(imu, golden, tmp_path):
     imu_csv = np.genfromtxt(tmp_path / "golden_log_imu.csv", delimiter=",", names=True)
     assert len(imu_csv) == 4
     meta = json.loads((tmp_path / "golden_log.json").read_text())
-    assert meta["protocol_version"] == 8
+    assert meta["protocol_version"] == 9
     assert meta["imu2"]["imu"] == "LSM6DSOX"
     summary = meta["summary"]
     assert summary["imu2_samples"] == 2 and summary["imu2_board_bus_errors"] == 2
     assert summary["board_rejected"] == 7 and summary["imu2_board_rejected"] == 4
+    assert summary["board_filter_imu"] == ["LSM6DSOX + LIS3MDL"]
     assert meta["baro"] == "BMP388"
     # Calibrated IMU: the board's gyro bias removed, then rotated (gyro chip (x, -1, 2) counts).
     imu_cal = np.genfromtxt(tmp_path / "golden_log_imu_cal.csv", delimiter=",", names=True)

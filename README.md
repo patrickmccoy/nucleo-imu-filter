@@ -130,23 +130,35 @@ isn't found.
 ## Attitude
 
 The firmware runs two attitude filters from `third_party/imu-fusion` (a submodule; `git submodule
-update --init` fetches it) side by side on every IMU sample, starting once the boot gyro bias is
-measured: the Mahony filter and the MEKF (multiplicative extended Kalman filter), so they can be
+update --init` fetches it) side by side on every sample of one IMU, starting once that IMU's boot
+gyro bias is measured (or after 10 s without one): the Mahony filter and the MEKF (multiplicative extended Kalman filter), so they can be
 compared live. The console shows each one's roll, pitch and yaw at 10 Hz (`att mahony`, `att mekf`;
 yaw is the magnetic heading of the board's forward axis, and the MEKF line adds its 1σ tilt and
 heading uncertainty), plus the calibrated sensor readings and each filter's cost once a second. In
-the Release build Mahony takes about 8 µs per update and the MEKF 45 µs (2.5% of the CPU).
+the Release build Mahony takes about 8 µs per update and the MEKF 50 µs (2% of the CPU at the
+LSM6DSOX's 405 Hz).
 
-While logging, each filter sends an Attitude frame at 112.5 Hz (log protocol 4: estimate, bias,
-filter id and the MEKF's uncertainties; protocol 5 added Baro frames). `decode` writes one `<log>_board_<filter>.csv` per filter,
+The filters run in their own task (`src/fusion_task.cpp`, priority 3, below both IMU tasks): each
+IMU task posts its calibrated body-frame samples to a queue, and the sensor task posts barometer
+readings. `fusion_task::kSource` picks the IMU that feeds them; samples from the other are
+ignored. It is the LSM6DSOX and LIS3MDL for now, while the ICM-20948 breakout has a marginal
+connection and a calibration from before it was turned over. The `-- filters on the ...` line
+shows the source, the samples filtered and any dropped from the queue. The cost maxima include
+time the task spends preempted by the IMU tasks' reads (up to about 0.9 ms); the averages do not
+change. The barometer is still read by the sensor task, between ICM-20948 samples, so the
+vertical filter gets no barometer readings while the ICM-20948 is off the bus.
+
+While logging, each filter sends an Attitude frame on every IMU sample at least 7.5 ms after the
+last one: 112.5 Hz on the ICM-20948, about 101 Hz on the LSM6DSOX (log protocol 4: estimate,
+bias, filter id and the MEKF's uncertainties; protocol 9 adds which IMU feeds the filters, which
+`decode` prints). `decode` writes one `<log>_board_<filter>.csv` per filter,
 in the same columns as `fusion-replay` output, so a replay of the log on the Mac can be compared
 with what the board computed.
 
 ## Altitude
 
 The vertical Kalman filter (`fusion::VerticalKf`) runs on every IMU sample after the MEKF, on the
-MEKF's attitude, and takes each barometer reading after the attitude step of the sample it came
-with (the order `fusion-replay --alt` uses). It estimates height from where it started (its
+MEKF's attitude, and takes each barometer reading as it arrives in the fusion task's queue. It estimates height from where it started (its
 reference pressure, the first half second after boot), vertical speed and the vertical
 accelerometer bias. It detects rest (gyro and accelerometer quiet for 0.3 s): at rest it holds
 the height and reads pressure changes as the reference moving (weather), so the height does not
@@ -154,7 +166,7 @@ follow the weather overnight; while moving, pressure changes are height. The con
 `alt` line at 10 Hz (height, vertical speed, their 1σ, the bias, how far the reference has moved,
 at rest or moving) and its cost once a second: about 8 µs per IMU sample and 12 µs per barometer
 reading in the Release build (0.5% of the CPU). While logging, it sends an Altitude frame with
-each pair of Attitude frames (112.5 Hz, log protocol 6; flag bit 1 is at rest); `decode` writes
+each pair of Attitude frames (log protocol 6; flag bit 1 is at rest); `decode` writes
 them to `<log>_board_alt.csv`. Board
 and replay agree to 0.01 m once the replay's filter has settled (the replay starts cold at the
 start of the log; the board's filter has run since boot). How well it works, against measured
@@ -317,7 +329,7 @@ and heap exhaustion print a message on the serial port, turn LD2 on and stop at 
 | `cmake/arm-none-eabi.cmake` | Cross toolchain file (Cortex-M4F, hard float, newlib-nano) |
 | `bsp/` | Clock (100 MHz from HSI), LED, USART2 (DMA), I2C1 (shared by tasks under a mutex), TIM2 µs timer, IMU interrupts (PA8, PB10), linker script, syscalls |
 | `config/FreeRTOSConfig.h` | Kernel configuration (1 kHz tick, heap_4 48 KiB, priorities) |
-| `src/` | Application, console and commands, sensor task, calibration, binary log frames, RTOS hooks, C++ runtime (`new` → FreeRTOS heap) |
+| `src/` | Application, console and commands, sensor, second-IMU and fusion tasks, calibration, binary log frames, RTOS hooks, C++ runtime (`new` → FreeRTOS heap) |
 | `calibration/` | Fitted accel/mag calibration (`icm20948.json`), source of `src/calibration_data.hpp` |
 | `src/drivers/` | ICM-20948 driver (AK09916 magnetometer read through its auxiliary I2C master), BMP388 barometer, LSM6DSOX and LIS3MDL (second IMU) |
 | `tools/openocd.cfg` | Nucleo-F411RE ST-LINK config |

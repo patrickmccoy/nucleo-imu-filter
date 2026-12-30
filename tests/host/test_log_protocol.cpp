@@ -151,6 +151,7 @@ std::vector<uint8_t> golden_log() {
     att.flags = kAttFlagInitialized | kAttFlagHeading;
     att.update_cycles = 4500;
     att.filter = static_cast<uint8_t>(FilterId::Mekf);
+    att.imu = 1;  // the LSM6DSOX feeds the filters
     att.tilt_sigma = 0.0015f;
     att.heading_sigma = 0.0025f;
     att.gyro_bias_sigma_z = 0.0001f;

@@ -8,6 +8,7 @@
 #include "console.hpp"
 #include "drivers/lis3mdl.hpp"
 #include "drivers/lsm6dsox.hpp"
+#include "fusion_task.hpp"
 #include "log_protocol.hpp"
 #include "sample_check.hpp"
 #include "task.h"
@@ -86,6 +87,9 @@ constexpr uint32_t kMaxConsecutiveErrors = 10;
 // once, at most 9.6 ms late.
 constexpr uint32_t kMagPollDivider = 4;
 constexpr float kGyroBiasWindowS = 2.0f;
+// If the board is not still long enough for a gyro bias by then, the filters start without one
+// (it is applied when it comes in; the filters estimate the rest).
+constexpr uint32_t kGyroBiasWaitUs = 10'000'000;
 
 struct Stats {
     uint32_t samples = 0;
@@ -173,6 +177,9 @@ void imu2_task(void*) {
     bias_est.start(static_cast<uint32_t>(imu.output_rate_hz() * kGyroBiasWindowS));
     cal::Vec3 bias{};
     bool bias_valid = false;
+    bool feeding = false;  // samples go to the filters (if they are on this IMU)
+    bool have_first = false;
+    uint32_t first_us = 0;
 
     drivers::Lsm6dsox::Sample s{};
     sample_check::SpikeFilter spikes;
@@ -253,6 +260,17 @@ void imu2_task(void*) {
             console::print("LSM6DSOX gyro bias: %.3f %.3f %.3f dps\n", d(bias[0] * kRadToDeg), d(bias[1] * kRadToDeg),
                            d(bias[2] * kRadToDeg));
         }
+        if (!have_first) {
+            have_first = true;
+            first_us = t_us;
+        }
+        if (!feeding && (bias_valid || t_us - first_us >= kGyroBiasWaitUs)) {
+            feeding = true;
+            if (!bias_valid) {
+                console::print("LSM6DSOX gyro bias: board not still for %lu s; filters start without one\n",
+                               static_cast<unsigned long>(kGyroBiasWaitUs / 1'000'000));
+            }
+        }
 
         bool mag_new = false;
         if (poll_mag) {
@@ -263,6 +281,19 @@ void imu2_task(void*) {
                 st.mag_overruns += m.overrun ? 1 : 0;
             } else if (mag.error() != drivers::Lis3mdl::Error::None) {
                 ++st.bus_errors;
+            }
+        }
+
+        // Calibrated and in the body frame (forward, right, down), as for the ICM-20948. The LIS3MDL
+        // shares the LSM6DSOX's axes and mounting.
+        const cal::Vec3 acc_b = cal::rotate(cal::kChipToBody2, cal::kAccel2.apply(s.accel_mps2));
+        const cal::Vec3 gyr_b = cal::rotate(
+            cal::kChipToBody2, {s.gyro_rps[0] - bias[0], s.gyro_rps[1] - bias[1], s.gyro_rps[2] - bias[2]});
+        if (feeding) {
+            fusion_task::post_imu(fusion_task::Source::Lsm6dsox, t_us, acc_b, gyr_b);
+            if (mag_new) {
+                fusion_task::post_mag(fusion_task::Source::Lsm6dsox, m.t_us,
+                                      cal::rotate(cal::kChipToBody2, cal::kMag2.apply(m.mag_uT)));
             }
         }
 
@@ -301,11 +332,8 @@ void imu2_task(void*) {
                                                 st.mag_overruns, st.rejected};
                 (void)telemetry::send(logproto::FrameType::Stats2, &p, sizeof p);
             } else {
-                // Calibrated and in the body frame (forward, right, down), as for the ICM-20948. The
-                // LIS3MDL shares the LSM6DSOX's axes and mounting.
-                const cal::Vec3 a = cal::rotate(cal::kChipToBody2, cal::kAccel2.apply(s.accel_mps2));
-                const cal::Vec3 g = cal::rotate(
-                    cal::kChipToBody2, {s.gyro_rps[0] - bias[0], s.gyro_rps[1] - bias[1], s.gyro_rps[2] - bias[2]});
+                const cal::Vec3& a = acc_b;
+                const cal::Vec3& g = gyr_b;
                 const cal::Vec3 mb = have_mag ? cal::rotate(cal::kChipToBody2, cal::kMag2.apply(m.mag_uT)) : cal::Vec3{};
                 console::print("imu2 acc %7.3f %7.3f %7.3f |%6.3f| m/s2  gyr %6.2f %6.2f %6.2f dps  "
                                "mag %6.1f %6.1f %6.1f |%5.1f| uT  %.1f C\n",

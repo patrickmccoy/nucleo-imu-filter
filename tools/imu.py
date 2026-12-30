@@ -79,9 +79,13 @@ LOG_DIR = ROOT / "logs"
 
 BAUD = 921600
 GRAVITY = 9.80665
-PROTOCOL_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8)  # 2 added Attitude frames, 3 a filter id in them, 4 uncertainties,
-                                           # 5 Baro frames and baro counters in Stats, 6 Altitude frames,
-                                           # 7 the second IMU (Imu2, Mag2, Info2, Stats2)
+PROTOCOL_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9)  # 2 added Attitude frames, 3 a filter id in them,
+                                              # 4 uncertainties, 5 Baro frames and baro counters in
+                                              # Stats, 6 Altitude frames, 7 the second IMU (Imu2, Mag2,
+                                              # Info2, Stats2), 8 rejected counts, 9 which IMU feeds
+                                              # the filters (Attitude byte 37)
+ATT_IMU_OFFSET = 37  # in a full-size Attitude frame; 0 (the ICM-20948) before protocol 9
+FILTER_IMU_NAMES = {0: "ICM-20948", 1: "LSM6DSOX + LIS3MDL"}
 
 FT_IMU, FT_MAG, FT_ATT, FT_BARO, FT_ALT, FT_INFO, FT_STATS, FT_TEXT = 0x01, 0x02, 0x03, 0x04, 0x05, 0x10, 0x11, 0x20
 FT_IMU2, FT_MAG2, FT_INFO2, FT_STATS2 = 0x06, 0x07, 0x12, 0x13  # second IMU (LSM6DSOX + LIS3MDL)
@@ -362,6 +366,7 @@ def read_log(path):
     # The recording starts with the "log on" reply; frames start after its delimiter.
     imu, mag, baro, alt, att, stats, infos, texts = [], [], [], [], [], [], [], []
     imu2, mag2, stats2, infos2 = [], [], [], []
+    att_imu = set()
     with open(path, "rb") as f:
         data = f.read()
     for ftype, p in dec.feed(data):
@@ -375,6 +380,8 @@ def read_log(path):
             alt.append(ALT_FMT.unpack(p))
         elif ftype == FT_ATT and unpack_attitude(p) is not None:
             att.append(unpack_attitude(p))
+            if len(p) == ATT_FMT.size:
+                att_imu.add(p[ATT_IMU_OFFSET])
         elif ftype == FT_INFO and len(p) == INFO_FMT.size:
             infos.append(Info(p))
         elif ftype == FT_STATS and unpack_stats(p) is not None:
@@ -415,6 +422,7 @@ def read_log(path):
         "alt": np.array(alt, dtype=np.float64).reshape(-1, 10),
         "stats": np.array(stats, dtype=np.int64).reshape(-1, 10),
         "att": np.array(att, dtype=np.float64).reshape(-1, ATT_FIELDS),
+        "att_imu": sorted(att_imu),
         "texts": texts,
         "info2": infos2[0] if infos2 else None,
         "stats2": np.array(stats2, dtype=np.int64).reshape(-1, 8),
@@ -468,6 +476,7 @@ def summarize(log):
         "board_int_glitches": int(st[:, 5].sum()) if len(st) else 0,
         "uart_dropped_bytes": int(st[-1, 6] - st[0, 6]) if len(st) > 1 else 0,
         "baro_samples": int(len(tb)),
+        "board_filter_imu": [FILTER_IMU_NAMES.get(i, f"IMU {i}") for i in log.get("att_imu", [])],
         "baro_rate_hz": round((len(tb) - 1) / ((tb[-1] - tb[0]) * 1e-6), 2) if len(tb) > 1 else 0,
         "baro_errors": int(st[:, 8].sum()) if len(st) else 0,
     }
@@ -496,6 +505,8 @@ def print_summary(s):
         f"bus errors {s['board_bus_errors']}, rejected {s['board_rejected']}, INT glitches {s['board_int_glitches']}, "
         f"dropped {s['uart_dropped_bytes']} B"
     )
+    if s.get("board_filter_imu"):
+        print(f"  board filters on the {', '.join(s['board_filter_imu'])}")
     if s["baro_samples"]:
         print(f"  baro {s['baro_samples']} samples, {s['baro_rate_hz']} Hz, {s['baro_errors']} errors")
     if "imu2_samples" in s:

@@ -11,6 +11,7 @@
 #include "console.hpp"
 #include "commands.hpp"
 #include "i2c_scan.hpp"
+#include "fusion_task.hpp"
 #include "imu2_task.hpp"
 #include "sensor_task.hpp"
 #include "stm32f4xx.h"
@@ -72,6 +73,8 @@ int main() {
     ok = xTaskCreate(sensor_task, "sensor", kSensorTaskStackWords, nullptr, kSensorTaskPriority, nullptr);
     configASSERT(ok == pdPASS);
     ok = xTaskCreate(imu2_task, "imu2", kImu2TaskStackWords, nullptr, kImu2TaskPriority, nullptr);
+    configASSERT(ok == pdPASS);
+    ok = xTaskCreate(fusion_task::task, "fusion", fusion_task::kStackWords, nullptr, fusion_task::kPriority, nullptr);
     configASSERT(ok == pdPASS);
 
     vTaskStartScheduler();  // does not return unless the idle/timer tasks cannot be created

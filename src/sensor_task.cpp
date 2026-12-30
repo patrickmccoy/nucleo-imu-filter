@@ -9,10 +9,8 @@
 #include "console.hpp"
 #include "drivers/bmp388.hpp"
 #include "drivers/icm20948.hpp"
+#include "fusion_task.hpp"
 #include "imu2_task.hpp"
-#include "fusion/attitude/mahony.hpp"
-#include "fusion/altitude/vertical_kf.hpp"
-#include "fusion/attitude/mekf.hpp"
 #include "log_protocol.hpp"
 #include "sample_check.hpp"
 #include "task.h"
@@ -135,121 +133,7 @@ struct GyroBias {
 
 cal::Vec3 sub(const cal::Vec3& a, const cal::Vec3& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
 
-fusion::Vec3 fv(const cal::Vec3& v) { return {v[0], v[1], v[2]}; }
 
-// The attitude filters, run side by side on every sample so they can be compared live. Static
-// rather than on the task stack; only the sensor task touches them.
-template <typename Config>
-Config with_mag_norm(Config c) {
-    c.mag_norm_uT = cal::kMag.field_uT;  // 0 (not calibrated) disables the magnitude gate
-    return c;
-}
-fusion::Mahony g_mahony{with_mag_norm(fusion::Mahony::Config{})};
-fusion::Mekf g_mekf{with_mag_norm(fusion::Mekf::Config{})};
-// Height and vertical speed, on the MEKF's attitude (the replays showed Mahony's tilt error after a
-// hard swing leaking into the vertical).
-fusion::VerticalKf g_vkf;
-
-struct FilterStats {
-    uint32_t imu_cycles_sum = 0;
-    uint32_t imu_cycles_max = 0;
-    uint32_t mag_cycles_max = 0;
-    uint32_t updates = 0;
-};
-
-struct FilterStep {
-    fusion::Status status = fusion::Status::NotInitialized;
-    uint32_t cycles = 0;  // of the IMU update
-};
-
-// One sample through one filter, timed.
-template <fusion::AttitudeFilter F>
-FilterStep step_filter(F& f, FilterStats& fs, const fusion::ImuSample& imu, const fusion::MagSample* mag) {
-    FilterStep r;
-    const uint32_t f0 = bsp::cycles::now();
-    r.status = f.update_imu(imu);
-    r.cycles = bsp::cycles::now() - f0;
-    fs.imu_cycles_sum += r.cycles;
-    fs.imu_cycles_max = r.cycles > fs.imu_cycles_max ? r.cycles : fs.imu_cycles_max;
-    ++fs.updates;
-    if (mag != nullptr) {
-        const uint32_t m0 = bsp::cycles::now();
-        (void)f.update_mag(*mag);
-        const uint32_t m_cycles = bsp::cycles::now() - m0;
-        fs.mag_cycles_max = m_cycles > fs.mag_cycles_max ? m_cycles : fs.mag_cycles_max;
-    }
-    return r;
-}
-
-void print_filter_timing(const char* name, const FilterStats& fs) {
-    console::print("-- %s: imu update %lu us avg, %lu us max; mag update %lu us max\n", name,
-                   static_cast<unsigned long>(bsp::cycles::to_us(fs.imu_cycles_sum / (fs.updates ? fs.updates : 1))),
-                   static_cast<unsigned long>(bsp::cycles::to_us(fs.imu_cycles_max)),
-                   static_cast<unsigned long>(bsp::cycles::to_us(fs.mag_cycles_max)));
-}
-
-void print_attitude(const char* name, const fusion::AttitudeState& a) {
-    const fusion::Euler e = a.q_nb.to_euler();
-    console::print("att %-6s roll %7.2f pitch %7.2f yaw %7.2f deg%s | bias %6.3f %6.3f %6.3f dps", name,
-                   d(e.roll * kRadToDeg), d(e.pitch * kRadToDeg), d(e.yaw * kRadToDeg),
-                   a.heading_valid ? "" : " (no heading)", d(a.gyro_bias_rps.x * kRadToDeg),
-                   d(a.gyro_bias_rps.y * kRadToDeg), d(a.gyro_bias_rps.z * kRadToDeg));
-    if (a.tilt_sigma_rad > 0.0f) {
-        console::print(" | sigma tilt %.2f heading %.2f deg\n", d(a.tilt_sigma_rad * kRadToDeg),
-                       d(a.heading_sigma_rad * kRadToDeg));
-    } else {
-        console::print("\n");
-    }
-}
-
-void send_attitude(logproto::FilterId filter, const fusion::AttitudeState& a, fusion::Status status,
-                   uint32_t cycles) {
-    logproto::AttitudePayload p{};
-    p.filter = static_cast<uint8_t>(filter);
-    p.t_us = a.t_us;
-    p.q[0] = a.q_nb.w;
-    p.q[1] = a.q_nb.x;
-    p.q[2] = a.q_nb.y;
-    p.q[3] = a.q_nb.z;
-    p.gyro_bias[0] = a.gyro_bias_rps.x;
-    p.gyro_bias[1] = a.gyro_bias_rps.y;
-    p.gyro_bias[2] = a.gyro_bias_rps.z;
-    p.flags = static_cast<uint8_t>((a.initialized ? logproto::kAttFlagInitialized : 0) |
-                                   (a.heading_valid ? logproto::kAttFlagHeading : 0));
-    p.status = static_cast<uint8_t>(status);
-    p.update_cycles = static_cast<uint16_t>(cycles > 0xFFFF ? 0xFFFF : cycles);
-    p.tilt_sigma = a.tilt_sigma_rad;
-    p.heading_sigma = a.heading_sigma_rad;
-    p.gyro_bias_sigma_z = a.gyro_bias_sigma_rps.z;
-    (void)telemetry::send(logproto::FrameType::Attitude, &p, sizeof p);
-}
-
-void print_altitude(const fusion::AltitudeState& a) {
-    if (!a.initialized) {
-        console::print("alt waiting for the barometer\n");
-        return;
-    }
-    console::print("alt height %+7.3f m  vz %+6.3f m/s | sigma %.3f m %.3f m/s | accel bias %+.4f m/s2 | "
-                   "reference %+.2f m | %s\n",
-                   d(a.height_m), d(a.vz_mps), d(a.height_sigma_m), d(a.vz_sigma_mps), d(a.accel_bias_mps2),
-                   d(a.baro_error_m), a.at_rest ? "at rest" : "moving");
-}
-
-void send_altitude(const fusion::AltitudeState& a, fusion::Status status, uint32_t cycles) {
-    logproto::AltitudePayload p{};
-    p.t_us = a.t_us;
-    p.height_m = a.height_m;
-    p.vz_mps = a.vz_mps;
-    p.accel_bias_mps2 = a.accel_bias_mps2;
-    p.baro_height_m = a.baro_height_m;
-    p.height_sigma_m = a.height_sigma_m;
-    p.vz_sigma_mps = a.vz_sigma_mps;
-    p.flags = static_cast<uint8_t>((a.initialized ? logproto::kAltFlagInitialized : 0) |
-                                   (a.at_rest ? logproto::kAltFlagAtRest : 0));
-    p.status = static_cast<uint8_t>(status);
-    p.update_cycles = static_cast<uint16_t>(cycles > 0xFFFF ? 0xFFFF : cycles);
-    (void)telemetry::send(logproto::FrameType::Altitude, &p, sizeof p);
-}
 
 void send_info(const drivers::Icm20948& imu, const GyroBias& gb) {
     logproto::InfoPayload p{};
@@ -333,16 +217,13 @@ void sensor_task(void*) {
     }
     uint32_t baro_consecutive_errors = 0;
     BaroStats bst;
-    FilterStats fst_vkf;           // imu_cycles: VerticalKf::update_imu; mag_cycles: update_baro
     drivers::Bmp388::Sample baro_s{};
-    bool baro_new = false;         // a reading for the vertical filter, applied after the attitude step
 
     g_min_edge_spacing_us = static_cast<uint32_t>(0.5e6f / imu.output_rate_hz());
     const uint32_t icm_period_us = static_cast<uint32_t>(1e6f / imu.output_rate_hz());
     bsp::imu_int::init(on_data_ready);
     bsp::imu_int::enable(true);
 
-    const uint32_t print_every = static_cast<uint32_t>(imu.output_rate_hz() / 10.0f + 0.5f);  // ~10 Hz
     drivers::Icm20948::Sample s{};
     sample_check::SpikeFilter spikes{[] {
         sample_check::Limits l;
@@ -353,9 +234,7 @@ void sensor_task(void*) {
     GyroBias gyro_bias;
     gyro_bias.start(imu.output_rate_hz());
     bool was_logging = false;
-    bool filter_running = false;  // starts once the boot gyro bias is in (or given up on)
-    FilterStats fst_mahony;
-    FilterStats fst_mekf;
+    bool filter_running = false;  // samples go to the filters once the boot gyro bias is in (or given up on)
     Stats st;
     uint32_t stats_start_us = bsp::timer::micros();
     uint32_t last_t_us = 0;
@@ -417,11 +296,10 @@ void sensor_task(void*) {
         last_t_us = t_us;
         have_last = true;
 
-        baro_new = false;
         if (g_baro_ok && st.samples % kBaroPollDivider == 0) {
             drivers::Bmp388::Sample& b = baro_s;
             if (baro.read(t_us, b)) {
-                baro_new = true;
+                fusion_task::post_baro(b.t_us, b.pressure_pa, b.temp_c);
                 baro_consecutive_errors = 0;
                 const float alt = pressure_altitude_m(b.pressure_pa);
                 if (bst.samples == 0) {
@@ -472,37 +350,12 @@ void sensor_task(void*) {
         const cal::Vec3 gyr = cal::rotate(cal::kChipToBody, sub(s.gyro_rps, gyro_bias.bias));
 
         filter_running = filter_running || !gyro_bias.measuring;
-        FilterStep mahony_step;
-        FilterStep mekf_step;
         if (filter_running) {
-            const fusion::ImuSample fi{t_us, fv(acc), fv(gyr)};
-            const fusion::MagSample fm{t_us, fv(mag)};
-            const fusion::MagSample* fmp = (s.mag_new && !s.mag_overflow) ? &fm : nullptr;
-            mahony_step = step_filter(g_mahony, fst_mahony, fi, fmp);
-            mekf_step = step_filter(g_mekf, fst_mekf, fi, fmp);
+            fusion_task::post_imu(fusion_task::Source::Icm20948, t_us, acc, gyr);
+            if (s.mag_new && !s.mag_overflow) {
+                fusion_task::post_mag(fusion_task::Source::Icm20948, t_us, mag);
+            }
         }
-        const fusion::AttitudeState att = g_mahony.state();
-        const fusion::AttitudeState att_mekf = g_mekf.state();
-
-        // Vertical filter: the IMU sample on the MEKF's attitude, then the barometer reading taken
-        // with it (the order fusion-replay uses, so the board and a replay agree).
-        fusion::Status vkf_status = fusion::Status::NotInitialized;
-        uint32_t vkf_cycles = 0;
-        if (filter_running && att_mekf.initialized) {
-            const uint32_t v0 = bsp::cycles::now();
-            vkf_status = g_vkf.update_imu(fusion::ImuSample{t_us, fv(acc), fv(gyr)}, att_mekf.q_nb);
-            vkf_cycles = bsp::cycles::now() - v0;
-            fst_vkf.imu_cycles_sum += vkf_cycles;
-            fst_vkf.imu_cycles_max = vkf_cycles > fst_vkf.imu_cycles_max ? vkf_cycles : fst_vkf.imu_cycles_max;
-            ++fst_vkf.updates;
-        }
-        if (baro_new) {
-            const uint32_t b0 = bsp::cycles::now();
-            (void)g_vkf.update_baro(fusion::BaroSample{baro_s.t_us, baro_s.pressure_pa, baro_s.temp_c});
-            const uint32_t bc = bsp::cycles::now() - b0;
-            fst_vkf.mag_cycles_max = bc > fst_vkf.mag_cycles_max ? bc : fst_vkf.mag_cycles_max;
-        }
-        const fusion::AltitudeState alt_state = g_vkf.state();
 
         const bool logging = telemetry::logging();
         if (logging) {
@@ -510,23 +363,6 @@ void sensor_task(void*) {
                 send_info(imu, gyro_bias);
             }
             send_samples(s);
-            if (filter_running && st.samples % logproto::kAttitudeLogDivider == 0) {
-                send_attitude(logproto::FilterId::Mahony, att, mahony_step.status, mahony_step.cycles);
-                send_attitude(logproto::FilterId::Mekf, att_mekf, mekf_step.status, mekf_step.cycles);
-                if (alt_state.initialized) {
-                    send_altitude(alt_state, vkf_status, vkf_cycles);
-                }
-            }
-        } else if (st.samples % print_every == 0) {
-            if (att.initialized) {
-                print_attitude("mahony", att);
-                print_attitude("mekf", att_mekf);
-                if (g_baro_ok) {
-                    print_altitude(alt_state);
-                }
-            } else {
-                console::print("att waiting (%s)\n", fusion::to_string(mahony_step.status));
-            }
         }
         was_logging = logging;
 
@@ -559,14 +395,6 @@ void sensor_task(void*) {
                                d(acc[0]), d(acc[1]), d(acc[2]), d(norm(acc)), d(gyr[0] * kRadToDeg),
                                d(gyr[1] * kRadToDeg), d(gyr[2] * kRadToDeg), d(mag[0]), d(mag[1]), d(mag[2]),
                                d(norm(mag)), d(s.temp_c));
-                print_filter_timing("mahony", fst_mahony);
-                print_filter_timing("mekf", fst_mekf);
-                if (fst_vkf.updates > 0) {
-                    console::print("-- vertical: imu update %lu us avg, %lu us max; baro update %lu us max\n",
-                                   static_cast<unsigned long>(bsp::cycles::to_us(fst_vkf.imu_cycles_sum / fst_vkf.updates)),
-                                   static_cast<unsigned long>(bsp::cycles::to_us(fst_vkf.imu_cycles_max)),
-                                   static_cast<unsigned long>(bsp::cycles::to_us(fst_vkf.mag_cycles_max)));
-                }
                 console::print("-- imu %.1f Hz | mag %.1f Hz | missed %lu | bus errors %lu | rejected %lu | "
                                "mag overflow %lu | INT glitches %lu | read %lu us avg, %lu max | dt %lu..%lu us\n",
                                d(static_cast<float>(st.samples) / secs), d(static_cast<float>(st.mag_samples) / secs),
@@ -591,9 +419,6 @@ void sensor_task(void*) {
             }
             bst = BaroStats{};
             st = Stats{};
-            fst_mahony = FilterStats{};
-            fst_mekf = FilterStats{};
-            fst_vkf = FilterStats{};
             stats_start_us = t_us;
         }
     }

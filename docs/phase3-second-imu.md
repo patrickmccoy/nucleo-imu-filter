@@ -139,7 +139,12 @@ README), and the second IMU no longer waits for bus windows when the ICM-20948 s
    against temperature, then new reference logs with both sensors running, replayed through the
    attitude and altitude benchmarks once per IMU. Results go on a page next to
    [filter-results.md](filter-results.md).
-7. **Decide how to use it.**
+7. **Decide how to use it.** For now the filters run on the LSM6DSOX and LIS3MDL
+   (`fusion_task::kSource`), since the ICM-20948 drops off the bus when handled and its calibration
+   is stale. The filters moved into their own task, so either IMU can feed them; a 10 s log
+   replayed on the Mac from the LSM6DSOX's samples matched the board to 0.01° in tilt and Mahony's
+   yaw, and the MEKF's yaw to 0.2° while the replay's cold start was still settling. Options once
+   both IMUs are healthy:
    - **Pick one** if one sensor is clearly better.
    - **Virtual IMU:** a weighted average of both, after rotating into the body frame and resampling
      onto the ICM-20948's sample times (the chips run on different clocks and rates). It feeds the

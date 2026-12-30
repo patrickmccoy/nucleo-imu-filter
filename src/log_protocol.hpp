@@ -18,16 +18,17 @@
 
 namespace logproto {
 
-inline constexpr uint8_t kProtocolVersion = 8;  // 3: filter id in Attitude frames; 4: uncertainties;
+inline constexpr uint8_t kProtocolVersion = 9;  // 3: filter id in Attitude frames; 4: uncertainties;
                                                 // 5: Baro frames, baro counters in Stats;
                                                 // 6: Altitude frames;
                                                 // 7: second IMU (Imu2, Mag2, Info2, Stats2);
-                                                // 8: rejected-sample counts in Stats and Stats2
+                                                // 8: rejected-sample counts in Stats and Stats2;
+                                                // 9: Attitude frames say which IMU feeds the filters
 
 enum class FrameType : uint8_t {
     Imu = 0x01,    // every accel/gyro sample
     Mag = 0x02,    // every new magnetometer sample
-    Attitude = 0x03,  // the on-board filter's estimate, every kAttitudeLogDivider-th IMU sample
+    Attitude = 0x03,  // the on-board filters' estimates, at most every kAttitudeLogPeriodUs
     Baro = 0x04,   // every new barometer measurement (50 Hz)
     Altitude = 0x05,  // the vertical filter's estimate, with each pair of Attitude frames
     Imu2 = 0x06,   // every sample of the second IMU (LSM6DSOX): ImuPayload, scales in Info2
@@ -61,7 +62,8 @@ struct AttitudePayload {
     uint8_t status;       // fusion::Status of the last IMU update
     uint16_t update_cycles;  // CPU cycles of that update (100 per us), saturated at 65535
     uint8_t filter;       // FilterId: which estimator this is, when several run side by side
-    uint8_t reserved[3];
+    uint8_t imu;          // which IMU feeds the filters: 0 ICM-20948, 1 LSM6DSOX (protocol 9; 0 before)
+    uint8_t reserved[2];
     // 1-sigma uncertainties (rad, rad/s) from filters that keep a covariance; 0 from the others.
     float tilt_sigma;
     float heading_sigma;
@@ -158,7 +160,9 @@ inline constexpr uint8_t kAttFlagInitialized = 1U << 0;
 inline constexpr uint8_t kAttFlagHeading = 1U << 1;
 inline constexpr uint8_t kAltFlagInitialized = 1U << 0;
 inline constexpr uint8_t kAltFlagAtRest = 1U << 1;  // rest detected: height held, pressure changes to the reference
-inline constexpr uint32_t kAttitudeLogDivider = 5;  // 112.5 Hz at 562.5 Hz
+// Attitude frames (and Altitude) every IMU sample at least this far from the last logged one:
+// every 5th ICM-20948 sample (112.5 Hz), every 4th LSM6DSOX sample (~101 Hz).
+inline constexpr uint32_t kAttitudeLogPeriodUs = 7'500;
 
 // Largest payload: Text frames are cut to this length.
 inline constexpr std::size_t kMaxPayload = 120;
