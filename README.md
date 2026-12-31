@@ -1,4 +1,7 @@
 # nucleo-imu-filter
+
+[![CI](https://github.com/patrickmccoy/nucleo-imu-filter/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/patrickmccoy/nucleo-imu-filter/actions/workflows/ci.yml)
+
 Real-time attitude and altitude estimator using a raw 9-DoF IMU on a Nucleo-F411RE board.
 
 Firmware is C++20 on FreeRTOS, built with CMake + the Arm GNU Toolchain and flashed/debugged with OpenOCD
@@ -318,6 +321,10 @@ serial link. Those are checked on the hardware.
 GCC and Clang, again under ASan and UBSan, coverage (report in the job summary, HTML as an
 artifact), the Python tests, and Debug and Release firmware builds with Ubuntu's Arm GCC (the
 `.elf`, `.hex`, `.bin` and `.map` are kept as artifacts).
+
+The filters themselves are tested in the [imu-fusion](https://github.com/patrickmccoy/imu-fusion)
+repository's own CI, not here:
+[![imu-fusion CI](https://github.com/patrickmccoy/imu-fusion/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/patrickmccoy/imu-fusion/actions/workflows/ci.yml)
 
 ## Debug
 
