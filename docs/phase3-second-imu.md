@@ -1,7 +1,12 @@
 # Phase 3: second IMU (LSM6DSOX + LIS3MDL)
 
-**Status: in progress.** Steps 1–4 of the plan are done: wired, both drivers running, both IMUs
-logged together, mountings measured. Calibration is next (step 5).
+**Status: in progress, current build.** Steps 1–5 of the plan are done: wired, both drivers
+running, both IMUs logged together, mountings measured, the second IMU calibrated. The filters run
+on the LSM6DSOX and LIS3MDL for now. Step 6, comparing the two IMUs, has started. The ICM-20948
+breakout has an intermittent connection that this phase works around rather than fixes; see
+[ICM-20948 connection failures](#icm-20948-connection-failures). Photos taken 2026-12-31.
+
+![The current build: the Nucleo-F411RE and the sensor breadboard with the ICM-20948, BMP388 and LSM6DSOX + LIS3MDL](img/phase3-overview.jpg)
 
 In a 60 s log with everything running, nothing is missed and the bus has no errors: the ICM-20948
 at 561 Hz (samples 1777–1785 µs apart), the LSM6DSOX at 404 Hz (2467–2480 µs), the LIS3MDL at
@@ -13,7 +18,18 @@ bus as the ICM-20948 and the BMP388. The first goal is to measure the two IMUs a
 whether to fuse them, switch to one, or use one to check the other is decided from those
 measurements.
 
-## The board
+## The build
+
+![The breadboard from above: the ICM-20948 breakout top right (turned right side up), the BMP388 left and the LSM6DSOX + LIS3MDL breakout bottom right, with the two 2.0 kOhm pull-ups at the top left](img/phase3-sensors.jpg)
+
+The three sensor boards share one breadboard and one set of I2C wires. The ICM-20948 breakout
+now sits right side up, and the LSM6DSOX + LIS3MDL breakout sits below it with its X axis
+forward. The wires to the Nucleo are bundled and tied, so pulling on the cable doesn't tug at
+the breadboard.
+
+![The Nucleo-F411RE end: I2C on D14 and D15, the ICM-20948's data-ready on D7, the LSM6DSOX's on D6, and power from 3V3 and GND](img/phase3-nucleo.jpg)
+
+## The new IMU board
 
 ![The LSM6DSOX + LIS3MDL breakout from the front, with its axis marks and pin labels](img/phase3-imu-front.jpg)
 
@@ -105,12 +121,64 @@ axis-aligned mountings; the fitted ones are kept in the calibration files.
 The same recording showed a **marginal connection at the ICM-20948**: while the board was
 handled, it had 1,985 bus errors and 75 corrupt samples (a byte read as zero), while the
 LSM6DSOX and BMP388 on the same wires had none, and at rest it was clean again. The fault is
-between the shared bus and the ICM-20948's own pins (a solder joint from the rework, or its header
-in the breadboard). `cal mount` reads a pose from the median of each still stretch, so those
-samples did not shift it. Reflowing its joints and reseating it reduced the errors but did not end
-them: pressing on the breakout still drops it off the bus. A replacement (Adafruit's ICM-20948
-board) is on order; until then the firmware rejects implausible samples from either IMU (see the
-README), and the second IMU no longer waits for bus windows when the ICM-20948 stops sampling.
+between the shared bus and the ICM-20948's own pins. `cal mount` reads a pose from the median
+of each still stretch, so those samples did not shift it. The rest of that story is in the next
+section.
+
+## ICM-20948 connection failures
+
+Flipping the ICM-20948 breakout right side up meant desoldering and resoldering its header. Since
+then its connection to the bus has been intermittent. The other three chips on the same wires
+have had no errors throughout, so the fault is at the ICM-20948 breakout itself.
+
+### What was seen
+
+| When | What happened |
+| --- | --- |
+| Mounting recording, board held by hand | 1,985 bus errors and 75 corrupt samples (a byte read as zero) in 40 s; both IMUs lost samples while it failed |
+| Wiggle test, after reflowing its joints | Only pressing and rocking the breakout caused errors (163 in 5 s, rate down to 511 Hz, gaps up to 10.7 ms). Its six wires and lifting the whole breadboard caused none |
+| After the wiggle test | The MEKF's z gyro bias estimate sat at −0.50°/s, from corrupt samples that had reached the filters |
+| Press test, after reseating it | Missing from the bus for the first 20 s, hands off (no acknowledge on 20 init attempts), then bursts of 18–147 errors a second and another dropout |
+| About 80 minutes untouched | Data-ready pulses stopped altogether; the firmware waited for ever, and logging stopped with it |
+| First long still log | Delivered every 4th sample (141 Hz instead of 562 Hz) with about 2 bus errors a second for 20 minutes, until a 106-error burst restored the full rate. The LSM6DSOX, reading in the ICM-20948's bus windows, got only 275 of its 405 samples a second |
+| 30 s untouched, later | Bursts of 5–56 bus errors a second between clean stretches |
+
+The pattern points to a header pin or joint that only just makes contact: it fails when the
+breakout is pressed, and sometimes on its own. Why it once settled at a quarter rate isn't known
+for certain. A corrupted transfer that changed one of the chip's settings would explain it, but
+the log doesn't record the chip's registers.
+
+### How the firmware deals with it
+
+The breakout stays in place for now. The firmware is built so that a failing ICM-20948 can't
+corrupt the results or stop the rest of the system:
+
+- **Filters on the LSM6DSOX.** The attitude and altitude filters run in their own task, fed by
+  the LSM6DSOX and LIS3MDL (`fusion_task::kSource`), so they keep running when the ICM-20948
+  drops out.
+- **Plausibility check on samples.** Samples from either IMU with an impossible jump in
+  temperature, acceleration or rotation, or with status bits that always read 0, are rejected
+  before they are logged or reach the filters, and counted (`src/sample_check.hpp`). This stops
+  corrupt samples from pushing a false gyro bias into the filters again.
+- **Re-initialising it.** The firmware resets and reconfigures the ICM-20948, and says so on the
+  console, after 10 read errors in a row, 1 s without a data-ready pulse, or a second with under
+  90 % of its samples. A forced 0.3 s stall took one re-initialisation and was back at 562 Hz
+  within 2 s.
+- **The second IMU doesn't wait for it.** The LSM6DSOX reads in the ICM-20948's bus windows,
+  but when no window has opened for two ICM-20948 periods it reads at once. A failing
+  ICM-20948 used to cost it up to 306 samples a second; in the next wiggle test it lost at most
+  25.
+- **The analysis allows for gaps.** `tools/noise.py` leaves out averaging windows that span lost
+  samples, and warns when either IMU lost more than 1 % of its samples or ran off its nominal
+  rate.
+
+### The fix
+
+A replacement, Adafruit's ICM-20948 board (product 4554), is on order. Its STEMMA QT connectors
+let it, the BMP388 and the LSM6DSOX + LIS3MDL board share one chain of cables, with only the two
+data-ready wires run separately. When it arrives it gets its mounting measured with `cal mount`
+and its accelerometer and magnetometer calibrated. Until then the current ICM-20948 stays
+uncalibrated, and its noise results are provisional.
 
 ## Plan
 
@@ -140,9 +208,8 @@ README), and the second IMU no longer waits for bus windows when the ICM-20948 s
    attitude and altitude benchmarks once per IMU. Results go on a page next to
    [filter-results.md](filter-results.md). The noise half has its page,
    [imu-noise.md](imu-noise.md), and `tools/noise.py`. The first attempt at its long still log
-   showed the ICM-20948 dropping to a quarter of its rate, and later stopping, amid bus errors from
-   its marginal connection; the firmware now re-initialises it when it runs under 90 % of its rate
-   for a second or sends nothing for 1 s.
+   was spoiled by the ICM-20948's connection (see
+   [ICM-20948 connection failures](#icm-20948-connection-failures)); an overnight log is next.
 7. **Decide how to use it.** For now the filters run on the LSM6DSOX and LIS3MDL
    (`fusion_task::kSource`), since the ICM-20948 drops off the bus when handled and its calibration
    is stale. The filters moved into their own task, so either IMU can feed them; a 10 s log

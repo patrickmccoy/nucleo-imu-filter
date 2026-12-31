@@ -4,16 +4,17 @@ Real-time attitude and altitude estimator using a raw 9-DoF IMU on a Nucleo-F411
 Firmware is C++20 on FreeRTOS, built with CMake + the Arm GNU Toolchain and flashed/debugged with OpenOCD
 through the on-board ST-LINK. Peripherals are driven at register level through the CMSIS device headers (no HAL).
 
-![The current build: the Nucleo-F411RE and a breadboard with the ICM-20948 IMU and BMP388 barometer](docs/img/phase2-overview.jpg)
+![The current build: the Nucleo-F411RE and a breadboard with the ICM-20948 and LSM6DSOX + LIS3MDL IMUs and the BMP388 barometer](docs/img/phase3-overview.jpg)
 
 Build phases, each with photos, its as-built wiring and results:
 
 1. [Phase 1 prototype](docs/phase1-prototype.md): Nucleo-F411RE and ICM-20948; calibration, the
    Mahony filter and the MEKF.
 2. [Phase 2: barometer and altitude](docs/phase2-barometer.md): BMP388, the vertical Kalman filter
-   with rest detection, and the live 3D view. **Current build.**
+   with rest detection, and the live 3D view.
 3. [Phase 3: second IMU](docs/phase3-second-imu.md): LSM6DSOX + LIS3MDL, to compare against the
-   ICM-20948. Planned.
+   ICM-20948, and how the firmware copes with the ICM-20948 breakout's failing connection.
+   **Current build.**
 
 ## Toolchain setup (macOS)
 
@@ -100,7 +101,8 @@ resistors, set `kFastBus = false` in `src/sensor_task.cpp` for 100 kHz and 225 H
 wire picks up false edges from the I2C lines; they are filtered and counted as `INT glitches`.
 If the data-ready pulses stop for 1 s, or it delivers under 90 % of its samples in a second, the
 firmware resets and reconfigures the ICM-20948 and says so on the console. The current breakout
-has been seen to stop on its own, and to drop to a quarter of its rate amid bus errors.
+has been seen to stop on its own, and to drop to a quarter of its rate amid bus errors (see
+[phase 3](docs/phase3-second-imu.md#icm-20948-connection-failures)).
 
 Both IMUs' samples pass a plausibility check (`src/sample_check.hpp`) before they are logged or
 reach the filters and the gyro bias estimate; rejected samples are counted as `rejected`. A
