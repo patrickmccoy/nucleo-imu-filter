@@ -142,11 +142,12 @@ have had no errors throughout, so the fault is at the ICM-20948 breakout itself.
 | About 80 minutes untouched | Data-ready pulses stopped altogether; the firmware waited for ever, and logging stopped with it |
 | First long still log | Delivered every 4th sample (141 Hz instead of 562 Hz) with about 2 bus errors a second for 20 minutes, until a 106-error burst restored the full rate. The LSM6DSOX, reading in the ICM-20948's bus windows, got only 275 of its 405 samples a second |
 | 30 s untouched, later | Bursts of 5–56 bus errors a second between clean stretches |
+| After 3.7 hours running | The magnetometer reported 187 samples a second instead of 100: each sample arrived twice, 1.8 ms apart, the first with only X updated. A board reset, or a re-initialisation of the chip, restored 100 Hz |
 
 The pattern points to a header pin or joint that only just makes contact: it fails when the
 breakout is pressed, and sometimes on its own. Why it once settled at a quarter rate isn't known
-for certain. A corrupted transfer that changed one of the chip's settings would explain it, but
-the log doesn't record the chip's registers.
+for certain, and the same goes for the torn magnetometer reads. A corrupted transfer that changed
+one of the chip's settings would explain both, but the log doesn't record the chip's registers.
 
 ### How the firmware deals with it
 
@@ -161,8 +162,8 @@ corrupt the results or stop the rest of the system:
   before they are logged or reach the filters, and counted (`src/sample_check.hpp`). This stops
   corrupt samples from pushing a false gyro bias into the filters again.
 - **Re-initialising it.** The firmware resets and reconfigures the ICM-20948, and says so on the
-  console, after 10 read errors in a row, 1 s without a data-ready pulse, or a second with under
-  90 % of its samples. A forced 0.3 s stall took one re-initialisation and was back at 562 Hz
+  console, after 10 read errors in a row, 1 s without a data-ready pulse, a second with under
+  90 % of its samples, or a second with more than 110 magnetometer samples. A forced 0.3 s stall took one re-initialisation and was back at 562 Hz
   within 2 s.
 - **The second IMU doesn't wait for it.** The LSM6DSOX reads in the ICM-20948's bus windows,
   but when no window has opened for two ICM-20948 periods it reads at once. A failing

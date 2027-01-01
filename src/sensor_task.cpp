@@ -61,7 +61,7 @@ constexpr uint32_t kSilentWaitsBeforeReinit = 10;  // 1 s without data-ready: re
 constexpr float kLowRateFraction = 0.9f;  // under 90 % of the samples due in a second: reset it too
 constexpr float kGyroBiasWindowS = 2.0f;
 constexpr uint32_t kGyroBiasMaxTries = 5;   // windows before giving up (10 s)
-constexpr float kMagRateWarnHz = 110.0f;    // the AK09916 runs at 100 Hz; more means duplicates
+constexpr float kMagRateWarnHz = 110.0f;    // the AK09916 runs at 100 Hz; more means torn reads
 // The BMP388 measures at 50 Hz; polling every 9th IMU sample (62.5 Hz at 562.5 Hz) sees each
 // measurement once, at most 16 ms late. A poll costs about 0.25 ms of bus time.
 constexpr uint32_t kBaroPollDivider = 9;
@@ -405,9 +405,6 @@ void sensor_task(void*) {
             const uint32_t glitches = g_int_glitches;
             g_int_glitches = 0;
             const float mag_hz = static_cast<float>(st.mag_samples) / secs;
-            if (mag_hz > kMagRateWarnHz) {
-                console::print("warning: magnetometer at %.1f Hz, expected 100 Hz (duplicate samples?)\n", d(mag_hz));
-            }
             if (logging) {
                 logproto::StatsPayload p{};
                 p.t_us = t_us;
@@ -455,14 +452,23 @@ void sensor_task(void*) {
             // changing a register would explain. Reset and reconfigure it, as when it stops.
             const float due = imu.output_rate_hz() * secs;
             const bool slow = rate_check_grace == 0 && static_cast<float>(st.samples) < kLowRateFraction * due;
+            // More magnetometer samples than the AK09916 makes: after hours of the marginal
+            // connection, the chip was seen delivering each sample twice, 1.8 ms apart, the first
+            // with only X updated (a torn copy). A clean re-init restores 100 Hz.
+            const bool mag_torn = rate_check_grace == 0 && mag_hz > kMagRateWarnHz;
             rate_check_grace = rate_check_grace > 0 ? rate_check_grace - 1 : 0;
             const uint32_t got = st.samples;
             bst = BaroStats{};
             st = Stats{};
             stats_start_us = t_us;
-            if (slow) {
-                console::print("ICM-20948: %lu of %lu samples in %.1f s; re-initialising\n",
-                               static_cast<unsigned long>(got), static_cast<unsigned long>(due), d(secs));
+            if (slow || mag_torn) {
+                if (slow) {
+                    console::print("ICM-20948: %lu of %lu samples in %.1f s; re-initialising\n",
+                                   static_cast<unsigned long>(got), static_cast<unsigned long>(due), d(secs));
+                } else {
+                    console::print("ICM-20948: magnetometer at %.1f Hz, expected 100 Hz (torn reads); "
+                                   "re-initialising\n", d(mag_hz));
+                }
                 bsp::imu_int::enable(false);
                 bsp::i2c::init(kI2cSpeed);
                 init_until_ok(imu, cfg);

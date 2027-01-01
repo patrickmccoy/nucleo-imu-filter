@@ -533,7 +533,7 @@ def print_summary(s):
     if s["imu_gaps"] or s["bad_frames"] or s["uart_dropped_bytes"] or s.get("imu2_gaps"):
         print("  warning: the log has gaps or lost frames")
     if s["mag_rate_hz"] > 110:
-        print("  warning: magnetometer above 100 Hz: duplicate samples?")
+        print("  warning: magnetometer above 100 Hz: torn reads?")
 
 
 def mount_matrix(cal):
