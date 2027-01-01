@@ -80,6 +80,8 @@ add_executable(firmware
     src/drivers/lsm6dsox.cpp
     src/drivers/lis3mdl.cpp
     src/imu2_task.cpp
+    src/baro_task.cpp
+    src/bus_window.cpp
     src/fusion_task.cpp
     src/rtos_hooks.cpp
     src/cpp_runtime.cpp)

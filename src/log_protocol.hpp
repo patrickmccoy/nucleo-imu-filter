@@ -18,12 +18,14 @@
 
 namespace logproto {
 
-inline constexpr uint8_t kProtocolVersion = 9;  // 3: filter id in Attitude frames; 4: uncertainties;
+inline constexpr uint8_t kProtocolVersion = 10;  // 3: filter id in Attitude frames; 4: uncertainties;
                                                 // 5: Baro frames, baro counters in Stats;
                                                 // 6: Altitude frames;
                                                 // 7: second IMU (Imu2, Mag2, Info2, Stats2);
                                                 // 8: rejected-sample counts in Stats and Stats2;
                                                 // 9: Attitude frames say which IMU feeds the filters
+                                                // 10: Info may have imu_id 0 (no ICM-20948: Info and
+                                                //     Stats still come once a second, with no IMU)
 
 enum class FrameType : uint8_t {
     Imu = 0x01,    // every accel/gyro sample
@@ -97,7 +99,7 @@ enum class FilterId : uint8_t {
 
 struct InfoPayload {
     uint8_t version;    // kProtocolVersion
-    uint8_t imu_id;     // 1 = ICM-20948
+    uint8_t imu_id;     // 1 = ICM-20948, 0 = none (protocol 10)
     uint8_t gyro_bias_valid;  // 1 once the gyro bias has been measured at rest
     uint8_t baro_id;    // 0 = none, 1 = BMP388 (protocol 5; reserved before)
     float imu_rate_hz;
@@ -150,6 +152,7 @@ struct Stats2Payload {
 };
 #pragma pack(pop)
 
+inline constexpr uint8_t kImuIdNone = 0;
 inline constexpr uint8_t kImuIdIcm20948 = 1;
 inline constexpr uint8_t kImuIdLsm6dsox = 2;
 inline constexpr uint8_t kMagIdLis3mdl = 1;

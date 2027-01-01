@@ -80,11 +80,12 @@ LOG_DIR = ROOT / "logs"
 
 BAUD = 921600
 GRAVITY = 9.80665
-PROTOCOL_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9)  # 2 added Attitude frames, 3 a filter id in them,
+PROTOCOL_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)  # 2 added Attitude frames, 3 a filter id in them,
                                               # 4 uncertainties, 5 Baro frames and baro counters in
                                               # Stats, 6 Altitude frames, 7 the second IMU (Imu2, Mag2,
                                               # Info2, Stats2), 8 rejected counts, 9 which IMU feeds
-                                              # the filters (Attitude byte 37)
+                                              # the filters (Attitude byte 37), 10 Info frames with no
+                                              # IMU while the ICM-20948 is missing
 ATT_IMU_OFFSET = 37  # in a full-size Attitude frame; 0 (the ICM-20948) before protocol 9
 FILTER_IMU_NAMES = {0: "ICM-20948", 1: "LSM6DSOX + LIS3MDL"}
 
@@ -177,7 +178,7 @@ class Info:
     def as_dict(self):
         return {
             "protocol_version": self.version,
-            "imu": "ICM-20948" if self.imu_id == 1 else f"id {self.imu_id}",
+            "imu": {0: "none", 1: "ICM-20948"}.get(self.imu_id, f"id {self.imu_id}"),
             "imu_rate_hz": self.rate_hz,
             "accel_scale_mps2_per_count": self.accel_scale,
             "gyro_scale_rps_per_count": self.gyro_scale,
@@ -401,7 +402,9 @@ def read_log(path):
             texts.append(p.decode(errors="replace"))
     if not infos:
         sys.exit(f"{path}: no Info frame; not a log from this firmware?")
-    info = infos[0]
+    # Protocol 10: Info frames with no IMU (imu_id 0) while the ICM-20948 is missing; its scales
+    # come from the first Info that has it.
+    info = next((i for i in infos if i.imu_id != 0), infos[0])
     if info.version not in PROTOCOL_VERSIONS:
         sys.exit(f"{path}: protocol version {info.version}, this tool reads {PROTOCOL_VERSIONS}")
     del data
@@ -473,11 +476,12 @@ def unwrap_us(t):
 def summarize(log):
     info, t, tm, tb = log["info"], log["t_imu"], log["t_mag"], log["t_baro"]
     dur = (t[-1] - t[0]) * 1e-6 if len(t) > 1 else 0.0
-    nominal = 1e6 / info.rate_hz
-    gaps = int(np.sum(np.diff(t) > 1.5 * nominal)) if len(t) > 1 else 0
+    # Length of the recording: the ICM-20948's samples, or without them the longest other stream.
+    span = dur or max([(x[-1] - x[0]) * 1e-6 for x in (log["t_imu2"], tb) if len(x) > 1], default=0.0)
+    gaps = int(np.sum(np.diff(t) > 1.5 * 1e6 / info.rate_hz)) if len(t) > 1 and info.rate_hz > 0 else 0
     st = log["stats"]
     s = {
-        "duration_s": round(dur, 3),
+        "duration_s": round(span, 3),
         "imu_samples": int(len(t)),
         "imu_rate_hz": round((len(t) - 1) / dur, 2) if dur > 0 else 0,
         "imu_gaps": gaps,
@@ -514,6 +518,8 @@ def summarize(log):
 
 
 def print_summary(s):
+    if not s["imu_samples"]:
+        print("  no ICM-20948 samples")
     print(
         f"  {s['duration_s']:.1f} s | imu {s['imu_samples']} samples, {s['imu_rate_hz']} Hz, {s['imu_gaps']} gaps | "
         f"mag {s['mag_samples']} samples, {s['mag_rate_hz']} Hz, {s['mag_overflows']} overflows\n"
@@ -619,6 +625,15 @@ def write_altitude(alt, stem, t0):
     return name
 
 
+def log_t0(log):
+    """Time zero of the CSVs: the first ICM-20948 sample, or without one the first LSM6DSOX or
+    barometer sample."""
+    for k in ("t_imu", "t_imu2", "t_baro"):
+        if len(log[k]):
+            return log[k][0]
+    return 0
+
+
 def decode(path, quiet=False, cal_path=None, out_dir=None, cal2_path=None):
     """Decodes a .bin log. cal_path / cal2_path: calibration JSON to apply to each IMU (default
     calibration/icm20948.json and calibration/lsm6dsox.json); out_dir: where to write the CSVs and
@@ -627,7 +642,7 @@ def decode(path, quiet=False, cal_path=None, out_dir=None, cal2_path=None):
     cal_path = Path(cal_path) if cal_path else CAL_JSON
     log = read_log(path)
     stem = (Path(out_dir) / path.stem) if out_dir else path.with_suffix("")
-    t0 = log["t_imu"][0] if len(log["t_imu"]) else 0
+    t0 = log_t0(log)
     with open(f"{stem}_imu.csv", "w") as f:
         f.write("t_us,ax_mps2,ay_mps2,az_mps2,gx_rps,gy_rps,gz_rps,temp_c\n")
         for t, a, g, tc in zip(log["t_imu"], log["accel"], log["gyro"], log["temp"]):
@@ -641,7 +656,7 @@ def decode(path, quiet=False, cal_path=None, out_dir=None, cal2_path=None):
         "source": path.name,
         "frame": "_imu.csv/_mag.csv, _imu2.csv/_mag2.csv: each chip's axes; _cal.csv: body frame (FRD) via its mount",
         "units": "SI, uncalibrated; gyro bias not removed (see gyro_bias_rps)",
-        "t_us": "microseconds since the first IMU sample",
+        "t_us": "microseconds since the first ICM-20948 sample (without one, the first LSM6DSOX or barometer sample)",
         **log["info"].as_dict(),
         "summary": summary,
         "board_text": log["texts"],

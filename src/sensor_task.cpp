@@ -7,7 +7,8 @@
 #include "calibration.hpp"
 #include "calibration_data.hpp"
 #include "console.hpp"
-#include "drivers/bmp388.hpp"
+#include "baro_task.hpp"
+#include "bus_window.hpp"
 #include "drivers/icm20948.hpp"
 #include "fusion_task.hpp"
 #include "imu2_task.hpp"
@@ -19,7 +20,6 @@
 namespace {
 
 TaskHandle_t g_task = nullptr;
-bool g_baro_ok = false;  // BMP388 found and configured
 volatile uint32_t g_edge_us = 0;      // written by the ISR, read by the task
 volatile uint32_t g_int_glitches = 0;  // edges rejected by the ISR
 uint32_t g_min_edge_spacing_us = 0;    // set before the interrupt is enabled
@@ -46,12 +46,6 @@ double d(float x) { return static_cast<double>(x); }  // printf takes doubles
 
 float norm(const std::array<float, 3>& v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
 
-// I2C speed and sample rate go together: a 23-byte read takes ~2.4 ms at 100 kHz and ~0.6 ms at
-// 400 kHz. 400 kHz needs stronger pull-ups than the ICM-20948 breakout has (without them every
-// transfer lost arbitration): use 2.0-4.7 kOhm from SDA and SCL to 3V3. Set kFastBus = false for a
-// bus that only has the breakout's own pull-ups.
-constexpr bool kFastBus = true;
-constexpr bsp::i2c::Speed kI2cSpeed = kFastBus ? bsp::i2c::Speed::Fast400k : bsp::i2c::Speed::Standard100k;
 constexpr uint8_t kRateDivider = kFastBus ? 1 : 4;  // 562.5 Hz : 225 Hz
 // +-1000 deg/s: hand motion reached 750 deg/s and clipped at +-500 (docs/imu-comparison.md).
 // Measured at rest, +-1000 adds no gyro noise on either chip; +-2000 adds up to 75 % on the
@@ -66,25 +60,6 @@ constexpr float kLowRateFraction = 0.9f;  // under 90 % of the samples due in a 
 constexpr float kGyroBiasWindowS = 2.0f;
 constexpr uint32_t kGyroBiasMaxTries = 5;   // windows before giving up (10 s)
 constexpr float kMagRateWarnHz = 110.0f;    // the AK09916 runs at 100 Hz; more means torn reads
-// The BMP388 measures at 50 Hz; polling every 9th IMU sample (62.5 Hz at 562.5 Hz) sees each
-// measurement once, at most 16 ms late. A poll costs about 0.25 ms of bus time.
-constexpr uint32_t kBaroPollDivider = 9;
-constexpr uint32_t kBaroMaxConsecutiveErrors = 10;
-
-// Pressure altitude in the standard atmosphere (sea level 101325 Pa, 15 C): good for height
-// differences; the absolute value moves with the weather.
-float pressure_altitude_m(float p_pa) { return 44330.77f * (1.0f - std::pow(p_pa / 101325.0f, 0.190263f)); }
-
-struct BaroStats {
-    uint32_t samples = 0;
-    uint32_t errors = 0;
-    double alt_sum = 0;   // relative to alt_ref, to keep the squares small
-    double alt_sq = 0;
-    float alt_ref = 0;
-    float last_p = 0;
-    float last_t = 0;
-};
-
 struct Stats {
     uint32_t samples = 0;
     uint32_t mag_samples = 0;
@@ -145,7 +120,7 @@ void send_info(const drivers::Icm20948& imu, const GyroBias& gb) {
     logproto::InfoPayload p{};
     p.version = logproto::kProtocolVersion;
     p.imu_id = logproto::kImuIdIcm20948;
-    p.baro_id = g_baro_ok ? logproto::kBaroIdBmp388 : logproto::kBaroIdNone;
+    p.baro_id = baro_task::present() ? logproto::kBaroIdBmp388 : logproto::kBaroIdNone;
     p.gyro_bias_valid = gb.valid ? 1 : 0;
     p.imu_rate_hz = imu.output_rate_hz();
     p.accel_scale = imu.accel_scale();
@@ -179,15 +154,52 @@ void send_samples(const drivers::Icm20948::Sample& s) {
     }
 }
 
+// While there is no ICM-20948 (not found, or being re-initialised), the log still gets its Info and
+// Stats frames once a second, with no IMU in them: the decoder starts from Info, and Stats carries
+// the barometer and UART counters, so the other sensors' logs stay readable.
+void service_log_without_imu() {
+    static bool was_logging = false;
+    static uint32_t last_us = 0;
+    const bool logging = telemetry::logging();
+    const uint32_t now = bsp::timer::micros();
+    if (!was_logging || now - last_us >= kStatsPeriodUs) {
+        const baro_task::Counts baro = baro_task::take_counts();
+        if (logging) {
+            if (was_logging) {
+                logproto::StatsPayload p{};
+                p.t_us = now;
+                p.uart_dropped = bsp::uart::dropped_bytes();
+                p.baro_samples = baro.samples;
+                p.baro_errors = baro.errors;
+                (void)telemetry::send(logproto::FrameType::Stats, &p, sizeof p);
+            }
+            logproto::InfoPayload p{};
+            p.version = logproto::kProtocolVersion;
+            p.imu_id = logproto::kImuIdNone;
+            p.baro_id = baro_task::present() ? logproto::kBaroIdBmp388 : logproto::kBaroIdNone;
+            (void)telemetry::send(logproto::FrameType::Info, &p, sizeof p);
+        }
+        last_us = now;
+    }
+    was_logging = logging;
+}
+
+// Tries to bring up the ICM-20948 once a second until it answers. The first failure is reported,
+// then one in 30, so a board without the chip doesn't fill the console.
 drivers::Icm20948::Error init_until_ok(drivers::Icm20948& imu, const drivers::Icm20948::Config& cfg) {
-    for (;;) {
+    for (uint32_t tries = 0;; ++tries) {
         const auto err = imu.init(cfg);
         if (err == drivers::Icm20948::Error::None) {
             return err;
         }
-        console::print("ICM-20948 init failed: %s (I2C: %s); retrying in 1 s\n",
-                       drivers::Icm20948::to_string(err), bsp::i2c::to_string(imu.last_bus_status()));
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (tries % 30 == 0) {
+            console::print("ICM-20948 init failed: %s (I2C: %s); retrying every 1 s\n",
+                           drivers::Icm20948::to_string(err), bsp::i2c::to_string(imu.last_bus_status()));
+        }
+        for (int i = 0; i < 10; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            service_log_without_imu();
+        }
     }
 }
 
@@ -197,7 +209,6 @@ void request_gyro_calibration() { g_gyro_cal_requested.store(true); }
 
 void sensor_task(void*) {
     g_task = xTaskGetCurrentTaskHandle();
-    bsp::i2c::init(kI2cSpeed);
 
     drivers::Icm20948 imu;
     drivers::Icm20948::Config cfg{};
@@ -211,20 +222,6 @@ void sensor_task(void*) {
                    (cal::kAccel.scale == cal::Vec3{1.0f, 1.0f, 1.0f} && cal::kAccel.bias == cal::Vec3{})
                        ? "not fitted" : "fitted",
                    cal::kMag.field_uT > 0.0f ? "fitted" : "not fitted");
-
-    drivers::Bmp388 baro;
-    const auto baro_err = baro.init();
-    g_baro_ok = baro_err == drivers::Bmp388::Error::None;
-    if (g_baro_ok) {
-        console::print("BMP388 ready at 0x%02X: %.0f Hz, pressure x8, temperature x1, IIR off\n", baro.address(),
-                       d(drivers::Bmp388::kRateHz));
-    } else {
-        console::print("BMP388: %s (I2C: %s); running without a barometer\n", drivers::Bmp388::to_string(baro_err),
-                       bsp::i2c::to_string(baro.last_bus_status()));
-    }
-    uint32_t baro_consecutive_errors = 0;
-    BaroStats bst;
-    drivers::Bmp388::Sample baro_s{};
 
     g_min_edge_spacing_us = static_cast<uint32_t>(0.5e6f / imu.output_rate_hz());
     const uint32_t icm_period_us = static_cast<uint32_t>(1e6f / imu.output_rate_hz());
@@ -288,7 +285,7 @@ void sensor_task(void*) {
 
         if (err == drivers::Icm20948::Error::BadData) {
             ++st.rejected;  // the transfer completed but was corrupted
-            imu2_bus_window(t_us, icm_period_us);  // the bus is quiet all the same
+            bus_window::open(t_us, icm_period_us);  // the bus is quiet all the same
             continue;
         }
         if (err != drivers::Icm20948::Error::None) {
@@ -312,7 +309,7 @@ void sensor_task(void*) {
         // Implausible samples go nowhere: not to the log, the filters or the gyro bias estimate.
         if (!sample_check::accepted(spikes.check(s.accel_mps2, s.gyro_rps, s.temp_c))) {
             ++st.rejected;
-            imu2_bus_window(t_us, icm_period_us);
+            bus_window::open(t_us, icm_period_us);
             continue;
         }
 
@@ -327,38 +324,8 @@ void sensor_task(void*) {
         last_t_us = t_us;
         have_last = true;
 
-        if (g_baro_ok && st.samples % kBaroPollDivider == 0) {
-            drivers::Bmp388::Sample& b = baro_s;
-            if (baro.read(t_us, b)) {
-                fusion_task::post_baro(b.t_us, b.pressure_pa, b.temp_c);
-                baro_consecutive_errors = 0;
-                const float alt = pressure_altitude_m(b.pressure_pa);
-                if (bst.samples == 0) {
-                    bst.alt_ref = alt;
-                }
-                const double da = static_cast<double>(alt - bst.alt_ref);
-                bst.alt_sum += da;
-                bst.alt_sq += da * da;
-                bst.last_p = b.pressure_pa;
-                bst.last_t = b.temp_c;
-                ++bst.samples;
-                if (telemetry::logging()) {
-                    const logproto::BaroPayload bp{b.t_us, b.pressure_pa, b.temp_c};
-                    (void)telemetry::send(logproto::FrameType::Baro, &bp, sizeof bp);
-                }
-            } else if (baro.error() != drivers::Bmp388::Error::None) {
-                ++bst.errors;
-                if (++baro_consecutive_errors >= kBaroMaxConsecutiveErrors) {
-                    console::print("BMP388: %lu read errors in a row (%s); re-initialising\n",
-                                   static_cast<unsigned long>(baro_consecutive_errors),
-                                   bsp::i2c::to_string(baro.last_bus_status()));
-                    g_baro_ok = baro.init() == drivers::Bmp388::Error::None;
-                    baro_consecutive_errors = 0;
-                }
-            }
-        }
         // This sample's transfers are done: the second IMU may use the bus until the next edge.
-        imu2_bus_window(t_us, icm_period_us);
+        bus_window::open(t_us, icm_period_us);
 
         if (s.mag_new) {
             if (s.mag_overflow) {
@@ -410,6 +377,7 @@ void sensor_task(void*) {
             const uint32_t glitches = g_int_glitches;
             g_int_glitches = 0;
             const float mag_hz = static_cast<float>(st.mag_samples) / secs;
+            const baro_task::Counts baro = baro_task::take_counts();
             if (logging) {
                 logproto::StatsPayload p{};
                 p.t_us = t_us;
@@ -419,8 +387,8 @@ void sensor_task(void*) {
                 p.bus_errors = st.bus_errors;
                 p.int_glitches = glitches;
                 p.uart_dropped = bsp::uart::dropped_bytes();
-                p.baro_samples = bst.samples;
-                p.baro_errors = bst.errors;
+                p.baro_samples = baro.samples;
+                p.baro_errors = baro.errors;
                 p.rejected = st.rejected;
                 (void)telemetry::send(logproto::FrameType::Stats, &p, sizeof p);
                 send_info(imu, gyro_bias);
@@ -440,17 +408,6 @@ void sensor_task(void*) {
                                static_cast<unsigned long>(bsp::cycles::to_us(st.read_cycles_max)),
                                static_cast<unsigned long>(st.dt_min_us == UINT32_MAX ? 0 : st.dt_min_us),
                                static_cast<unsigned long>(st.dt_max_us));
-                if (g_baro_ok && bst.samples > 0) {
-                    const double n = bst.samples;
-                    const double mean = bst.alt_sum / n;
-                    const double var = bst.alt_sq / n - mean * mean;
-                    const float alt = bst.alt_ref + static_cast<float>(mean);
-                    console::print("-- baro %.2f Pa %.2f C | pressure altitude %.2f m | "
-                                   "noise %.3f m | %.1f Hz | errors %lu\n",
-                                   d(bst.last_p), d(bst.last_t), d(alt),
-                                   var > 0 ? std::sqrt(var) : 0.0, static_cast<double>(n) / static_cast<double>(secs),
-                                   static_cast<unsigned long>(bst.errors));
-                }
             }
             // Fewer than 90 % of the samples due: the chip has been seen to drop to a quarter of
             // its rate (every 4th data-ready pulse) amid bus errors, which a corrupted transfer
@@ -463,7 +420,6 @@ void sensor_task(void*) {
             const bool mag_torn = rate_check_grace == 0 && mag_hz > kMagRateWarnHz;
             rate_check_grace = rate_check_grace > 0 ? rate_check_grace - 1 : 0;
             const uint32_t got = st.samples;
-            bst = BaroStats{};
             st = Stats{};
             stats_start_us = t_us;
             if (slow || mag_torn) {

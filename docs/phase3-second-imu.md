@@ -227,8 +227,12 @@ uncalibrated, and its noise results are provisional.
    (`fusion_task::kSource`), since the ICM-20948 drops off the bus when handled and its calibration
    is stale. The filters moved into their own task, so either IMU can feed them; a 10 s log
    replayed on the Mac from the LSM6DSOX's samples matched the board to 0.01° in tilt and Mahony's
-   yaw, and the MEKF's yaw to 0.2° while the replay's cold start was still settling. Options once
-   both IMUs are healthy:
+   yaw, and the MEKF's yaw to 0.2° while the replay's cold start was still settling. The barometer
+   then got its own task, reading in the ICM-20948's bus windows while that chip samples and at
+   once when it doesn't, and the firmware now runs and logs with any sensor missing; tested with
+   the ICM-20948 made unreachable, height, both filters and the log carried on from the other
+   chips. That lets the breadboard be rewired for the STEMMA QT replacement before it arrives.
+   Options once both IMUs are healthy:
    - **Pick one** if one sensor is clearly better.
    - **Virtual IMU:** a weighted average of both, after rotating into the body frame and resampling
      onto the ICM-20948's sample times (the chips run on different clocks and rates). It feeds the

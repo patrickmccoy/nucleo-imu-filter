@@ -10,6 +10,7 @@
 #include "drivers/lsm6dsox.hpp"
 #include "fusion_task.hpp"
 #include "log_protocol.hpp"
+#include "bus_window.hpp"
 #include "sample_check.hpp"
 #include "task.h"
 #include "telemetry.hpp"
@@ -22,10 +23,8 @@ TaskHandle_t g_task = nullptr;
 // LSM6DSOX (docs/imu-noise.md).
 constexpr auto kGyroRange = drivers::Lsm6dsox::GyroRange::Dps1000;
 constexpr uint32_t kBitDataReady = 1U << 0;  // from the INT1 interrupt
-constexpr uint32_t kBitWindow = 1U << 1;     // from the sensor task: the bus is quiet now
+constexpr uint32_t kBitWindow = 1U << 1;     // a bus window opened (bus_window.hpp)
 volatile uint32_t g_edge_us = 0;
-volatile uint32_t g_window_edge_us = 0;      // the ICM-20948 edge the last window follows
-volatile uint32_t g_window_period_us = 0;
 volatile uint32_t g_int_glitches = 0;
 uint32_t g_min_edge_spacing_us = 0;
 
@@ -48,39 +47,6 @@ void on_data_ready(uint32_t t_us) {
 // LIS3MDL poll (every 4th sample) another ~0.25 ms.
 constexpr uint32_t kImuBudgetUs = 450;
 constexpr uint32_t kMagBudgetUs = 300;
-
-// True while the window the sensor task last opened still has room for this sample's transfers.
-// It opens after the sensor task's own transfers for an ICM-20948 sample, and has room while the
-// transfers end before that sample's next edge.
-bool window_has_room(uint32_t budget_us) {
-    const uint32_t since = bsp::timer::micros() - g_window_edge_us;
-    return since + budget_us < g_window_period_us;
-}
-
-// True when the sensor task has not opened a window for over two ICM-20948 periods: it is not
-// sampling (no data-ready edges, or bus errors), so there are no windows to wait for.
-bool windows_stopped() {
-    return bsp::timer::micros() - g_window_edge_us > 2 * g_window_period_us;
-}
-
-// Waits for room in a bus window, judged by the clock, so a sample that arrives inside an open
-// window is read at once; otherwise until the next window opens (at most about one ICM-20948
-// period). Reads at once when the windows have stopped, so the second IMU keeps going when the
-// ICM-20948 doesn't.
-void wait_for_bus_window(uint32_t budget_us) {
-    for (int wakes = 0; wakes < 8; ++wakes) {
-        if (window_has_room(budget_us) || windows_stopped()) {
-            return;
-        }
-        uint32_t bits = 0;
-        // Wake in time to notice the windows stopping (the period is under 5 ms).
-        const uint32_t wait_us = 2 * g_window_period_us + 500;
-        if (xTaskNotifyWait(kBitWindow, kBitWindow, &bits, pdMS_TO_TICKS((wait_us + 999) / 1000)) == pdFALSE &&
-            windows_stopped()) {
-            return;
-        }
-    }
-}
 
 double d(float x) { return static_cast<double>(x); }
 
@@ -140,17 +106,9 @@ void init_lsm_until_ok(drivers::Lsm6dsox& imu, const drivers::Lsm6dsox::Config& 
 
 }  // namespace
 
-void imu2_bus_window(uint32_t icm_edge_us, uint32_t icm_period_us) {
-    if (g_task == nullptr) {
-        return;
-    }
-    g_window_edge_us = icm_edge_us;
-    g_window_period_us = icm_period_us;
-    xTaskNotify(g_task, kBitWindow, eSetBits);
-}
-
 void imu2_task(void*) {
     g_task = xTaskGetCurrentTaskHandle();
+    bus_window::subscribe(kBitWindow);
     vTaskDelay(pdMS_TO_TICKS(500));  // let the sensor task bring up the bus and the ICM-20948 first
 
     drivers::Lsm6dsox imu;
@@ -211,7 +169,7 @@ void imu2_task(void*) {
             continue;  // a stale window
         }
         const bool poll_mag = mag_ok && (st.samples + 1) % kMagPollDivider == 0;
-        wait_for_bus_window(poll_mag ? kImuBudgetUs + kMagBudgetUs : kImuBudgetUs);
+        bus_window::wait(poll_mag ? kImuBudgetUs + kMagBudgetUs : kImuBudgetUs, kBitWindow);
         // The newest sample: if another arrived while waiting, the older one is gone (BDU keeps
         // the newer pair whole) and counts as missed.
         const uint32_t t_us = g_edge_us;

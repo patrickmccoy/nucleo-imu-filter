@@ -9,6 +9,7 @@
 #include "FreeRTOS.h"
 #include "board.hpp"
 #include "console.hpp"
+#include "baro_task.hpp"
 #include "commands.hpp"
 #include "i2c_scan.hpp"
 #include "fusion_task.hpp"
@@ -63,6 +64,7 @@ int main() {
     console::print("\nnucleo-imu-filter | SYSCLK %lu Hz | FreeRTOS %s\n",
                    static_cast<unsigned long>(SystemCoreClock), tskKERNEL_VERSION_NUMBER);
     i2c_scan();
+    bsp::i2c::init(kI2cSpeed);
 
     BaseType_t ok = xTaskCreate(blink_task, "blink", configMINIMAL_STACK_SIZE, nullptr, kBlinkPriority, nullptr);
     configASSERT(ok == pdPASS);
@@ -71,6 +73,8 @@ int main() {
     ok = xTaskCreate(command_task, "commands", kCommandTaskStackWords, nullptr, kCommandTaskPriority, nullptr);
     configASSERT(ok == pdPASS);
     ok = xTaskCreate(sensor_task, "sensor", kSensorTaskStackWords, nullptr, kSensorTaskPriority, nullptr);
+    configASSERT(ok == pdPASS);
+    ok = xTaskCreate(baro_task::task, "baro", baro_task::kStackWords, nullptr, baro_task::kPriority, nullptr);
     configASSERT(ok == pdPASS);
     ok = xTaskCreate(imu2_task, "imu2", kImu2TaskStackWords, nullptr, kImu2TaskPriority, nullptr);
     configASSERT(ok == pdPASS);

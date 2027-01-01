@@ -71,7 +71,7 @@ def test_decoder_handles_byte_by_byte_input(imu):
 def test_golden_log_decodes(imu, golden):
     log = imu.read_log(golden)
     info = log["info"]
-    assert info.version == 9 and info.version in imu.PROTOCOL_VERSIONS
+    assert info.version == 10 and info.version in imu.PROTOCOL_VERSIONS
     assert info.imu_id == 1 and info.baro_id == 1 and info.gyro_bias_valid
     assert info.rate_hz == pytest.approx(562.5)
     assert info.accel_scale == pytest.approx(9.80665 / 8192)
@@ -129,7 +129,7 @@ def test_decode_writes_csvs(imu, golden, tmp_path):
     imu_csv = np.genfromtxt(tmp_path / "golden_log_imu.csv", delimiter=",", names=True)
     assert len(imu_csv) == 4
     meta = json.loads((tmp_path / "golden_log.json").read_text())
-    assert meta["protocol_version"] == 9
+    assert meta["protocol_version"] == 10
     assert meta["imu2"]["imu"] == "LSM6DSOX"
     summary = meta["summary"]
     assert summary["imu2_samples"] == 2 and summary["imu2_board_bus_errors"] == 2
@@ -390,3 +390,33 @@ def test_dip_check_confirms_matching_axes_and_flags_mismatched_ones(imu):
     _, spread = imu.dip_check(*dip_data(rng, turned), imu.SENSORS["lsm"], quiet=True)
     assert spread > 8
     assert imu.dip_check(np.zeros((0, 3)), [], np.zeros((0, 3)), [], imu.SENSORS["lsm"]) is None
+
+
+def test_log_without_the_icm20948_decodes(imu, tmp_path):
+    # Protocol 10: with no ICM-20948 the sensor task sends Info frames with imu_id 0 (and Stats
+    # frames) once a second; the barometer still logs. Times start at the first sample there is.
+    info = imu.INFO_FMT.pack(10, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    stats = imu.STATS_FMT.pack(2_000_000, 0, 0, 0, 0, 0, 0, 2, 0, 0)
+    data = frame(imu, imu.FT_INFO, info)
+    for k in range(3):
+        data += frame(imu, imu.FT_BARO, imu.BARO_FMT.pack(1_000_000 + 20_000 * k, 82000.0 + k, 22.5))
+    data += frame(imu, imu.FT_STATS, stats) + frame(imu, imu.FT_INFO, info)
+    path = tmp_path / "no_icm.bin"
+    path.write_bytes(data)
+    log = imu.decode(path, quiet=True, cal_path=tmp_path / "none.json", cal2_path=tmp_path / "none.json")
+    assert log["info"].imu_id == 0 and len(log["t_imu"]) == 0
+    assert log["pressure"].tolist() == [82000.0, 82001.0, 82002.0]
+    baro = np.loadtxt(tmp_path / "no_icm_baro.csv", delimiter=",", skiprows=1)
+    assert baro[:, 0].tolist() == [0, 20_000, 40_000]
+    summary = imu.summarize(log)
+    assert summary["imu_samples"] == 0 and summary["imu_gaps"] == 0 and summary["baro_samples"] == 3
+    assert summary["duration_s"] == pytest.approx(0.04)
+
+
+def test_info_with_the_imu_wins_over_info_without(imu, tmp_path):
+    # The ICM-20948 came back during the log: its scales come from the Info frame that has it.
+    none = imu.INFO_FMT.pack(10, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    icm = imu.INFO_FMT.pack(10, 1, 1, 1, 562.5, 9.80665 / 8192, 1e-3, 0.15, 1 / 333.87, 21.0, 0, 0, 0)
+    path = tmp_path / "back.bin"
+    path.write_bytes(frame(imu, imu.FT_INFO, none) + frame(imu, imu.FT_INFO, icm))
+    assert imu.read_log(path)["info"].imu_id == 1

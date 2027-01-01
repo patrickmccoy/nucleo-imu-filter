@@ -121,20 +121,27 @@ The second IMU has its own task: the LSM6DSOX at 416 Hz nominal (405 Hz on this 
 its INT1 interrupt, ±4 g and ±1000°/s, and the LIS3MDL polled every 4th sample, 80 Hz, ±4 gauss.
 Its samples are logged (`decode` writes `_imu2.csv` and `_mag2.csv`, in its chip axes) but not
 fused yet, and it prints an `imu2` reading and a `-- imu2` health line once a second. It reads only
-in a bus window: the ICM-20948 holds back its data-ready pulse while the bus carries traffic, even
-for another chip, which put up to 0.4 ms of error into its timestamps when the two IMUs read
-independently. The sensor task opens the window after its own transfers for each sample, and the
-second IMU's task, one priority above it, reads in what is left of that period: at once if a
-sample arrives while the window still has room for its transfers (0.45 ms, 0.75 ms with a LIS3MDL
-poll), otherwise when the next window opens.
+in a bus window (`src/bus_window.cpp`): the ICM-20948 holds back its data-ready pulse while the bus
+carries traffic, even for another chip, which put up to 0.4 ms of error into its timestamps when the
+two IMUs read independently. The sensor task opens the window after its own transfers for each
+sample, and the other readers (the second IMU's task, one priority above it, and the barometer's)
+use what is left of that period: each claims its bus time (0.45 ms for an LSM6DSOX sample, 0.75 ms
+with a LIS3MDL poll, 0.3 ms for the barometer) after the claims already made, at once if it fits
+before the next edge, otherwise in the next window. When the ICM-20948 isn't sampling there are no
+windows and they read at once.
 
-The BMP388 runs at 50 Hz (pressure oversampling x8, temperature x1, its IIR filter off) and is read
-on every 9th IMU sample, so each measurement is picked up at most 16 ms after it completes. Pressure
+The BMP388 runs at 50 Hz (pressure oversampling x8, temperature x1, its IIR filter off) and has its
+own task (`src/baro_task.cpp`), which polls it every 10 ms, so each measurement is picked up at most
+10 ms after it completes. Pressure
 and temperature are compensated with the chip's factory calibration. Once a second the console
 prints a `-- baro` line: pressure, temperature, pressure altitude (standard atmosphere, so it moves
 with the weather), and the noise of the last second's samples. At rest on
 the desk the noise is about 2 Pa, or 0.2 m per sample. The firmware runs without the barometer if it
-isn't found.
+isn't found, and looks for it again every 5 s.
+
+Every sensor is optional. Without the ICM-20948 the sensor task tries it once a second (reporting the
+first failure, then one in 30) and keeps the log's Info and Stats frames going with no IMU in them
+(log protocol 10), so the LSM6DSOX, LIS3MDL and BMP388 still log, filter and give height.
 
 ## Attitude
 
@@ -148,19 +155,18 @@ the Release build Mahony takes about 8 µs per update and the MEKF 50 µs (2% of
 LSM6DSOX's 405 Hz).
 
 The filters run in their own task (`src/fusion_task.cpp`, priority 3, below both IMU tasks): each
-IMU task posts its calibrated body-frame samples to a queue, and the sensor task posts barometer
+IMU task posts its calibrated body-frame samples to a queue, and the barometer task posts its
 readings. `fusion_task::kSource` picks the IMU that feeds them; samples from the other are
 ignored. It is the LSM6DSOX and LIS3MDL for now, while the ICM-20948 breakout has a marginal
 connection and a calibration from before it was turned over. The `-- filters on the ...` line
 shows the source, the samples filtered and any dropped from the queue. The cost maxima include
 time the task spends preempted by the IMU tasks' reads (up to about 0.9 ms); the averages do not
-change. The barometer is still read by the sensor task, between ICM-20948 samples, so the
-vertical filter gets no barometer readings while the ICM-20948 is off the bus.
+change.
 
 While logging, each filter sends an Attitude frame on every IMU sample at least 7.5 ms after the
 last one: 112.5 Hz on the ICM-20948, about 101 Hz on the LSM6DSOX (log protocol 4: estimate,
 bias, filter id and the MEKF's uncertainties; protocol 9 adds which IMU feeds the filters, which
-`decode` prints). `decode` writes one `<log>_board_<filter>.csv` per filter,
+`decode` prints; protocol 10 allows Info frames with no IMU, when the ICM-20948 is missing). `decode` writes one `<log>_board_<filter>.csv` per filter,
 in the same columns as `fusion-replay` output, so a replay of the log on the Mac can be compared
 with what the board computed.
 
