@@ -6,19 +6,19 @@
 
 namespace cal {
 
-// ICM-20948 accelerometer: 18 poses, residual 0.54 mg RMS (accel_20261223_114714.bin, 2026-12-23)
+// ICM-20948 accelerometer: 9 poses, residual 0.28 mg RMS (accel_20270101_054324.bin, 2027-01-01)
 inline constexpr AccelCalibration kAccel{
-    Vec3{-0.0884842f, -0.1902298f, -0.06295771f},
-    Vec3{0.9982494f, 0.9976074f, 0.9748443f},
+    Vec3{-0.03081263f, -0.1239024f, -0.08687073f},
+    Vec3{0.9985043f, 0.9972201f, 0.9758465f},
 };
 
-// AK09916 magnetometer: 9149 samples, |m| spread 1.86% (mag_20261223_121350.bin, 2026-12-23)
+// AK09916 magnetometer: 8978 samples, |m| spread 1.96% (mag_20270101_054733.bin, 2027-01-01)
 inline constexpr MagCalibration kMag{
-    Vec3{-32.84203f, -22.69334f, 35.5341f},
-    Mat3{Vec3{1.095759f, 0.01665107f, -0.1233286f},
-          Vec3{0.01665107f, 0.9804924f, -0.009201554f},
-          Vec3{-0.1233286f, -0.009201554f, 0.9449419f}},
-    47.90677f,
+    Vec3{0.5740803f, -12.36821f, -15.17176f},
+    Mat3{Vec3{1.076466f, 0.005585952f, -0.0167654f},
+          Vec3{0.005585952f, 1.008695f, -0.01958383f},
+          Vec3{-0.0167654f, -0.01958383f, 0.9216222f}},
+    50.01077f,
 };
 
 // ICM-20948 mounting: chip axes -> body axes (FRD). forward (body x) is chip -Y, right (body y) is chip -X, down (body z) is chip -Z. Measured with cal mount (mount.bin, 2026-12-28).
@@ -34,13 +34,13 @@ inline constexpr AccelCalibration kAccel2{
     Vec3{0.9970982f, 0.9886569f, 0.9948694f},
 };
 
-// LIS3MDL magnetometer: 7284 samples, |m| spread 1.63% (mag_lsm_20261230_051520.bin, 2026-12-30)
+// LIS3MDL magnetometer: 7302 samples, |m| spread 1.12% (mag_lsm_20270101_060638.bin, 2027-01-01)
 inline constexpr MagCalibration kMag2{
-    Vec3{0.4303449f, 59.87246f, -48.61251f},
-    Mat3{Vec3{0.9914615f, 0.02309986f, 0.001036155f},
-          Vec3{0.02309986f, 1.075907f, 0.01064821f},
-          Vec3{0.001036155f, 0.01064821f, 0.9380279f}},
-    48.02317f,
+    Vec3{5.70291f, 66.24165f, -61.77263f},
+    Mat3{Vec3{1.006073f, 0.02890848f, -0.00170297f},
+          Vec3{0.02890848f, 1.078629f, 0.01271604f},
+          Vec3{-0.00170297f, 0.01271604f, 0.922371f}},
+    48.59731f,
 };
 
 // LSM6DSOX mounting: chip axes -> body axes (FRD). forward (body x) is chip +X, right (body y) is chip -Y, down (body z) is chip -Z. Measured with cal mount (mount.bin, 2026-12-28).

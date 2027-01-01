@@ -29,3 +29,8 @@ def golden():
 @pytest.fixture(scope="session")
 def noise():
     return _load("noise_tool", ROOT / "tools" / "noise.py")
+
+
+@pytest.fixture(scope="session")
+def compare():
+    return _load("imu_compare_tool", ROOT / "tools" / "imu_compare.py")

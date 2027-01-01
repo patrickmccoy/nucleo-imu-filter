@@ -229,6 +229,11 @@ vertical filter, against measured heights); `--only attitude` or `--only altitud
 it after changing a filter or its gains, and commit the updated results with the change. To try a
 library change before it is committed, `uv run tools/bench.py --fusion-src ~/code/imu-fusion`.
 
+`uv run tools/imu_compare.py` does the same for the two IMUs: it replays the phase 3 reference logs
+in `data/reference/phase3/` (both IMUs recorded together) through the filters once per IMU, and
+writes [`docs/imu-comparison.md`](docs/imu-comparison.md), including how far the two IMUs'
+attitudes drift apart.
+
 ## Calibration and logging
 
 The gyro bias is measured at every boot: keep the board still for the first 2 s (`cal gyro`
@@ -312,7 +317,9 @@ tools/ci/host_coverage.sh                  # line coverage of src/ (Clang), fail
   Python tests, so the firmware and `tools/imu.py` stay in step.
 - **`tests/python`** (pytest): `tools/imu.py`'s decoder on the golden log, CSV output and the
   body-frame rotation, older payload versions, the timestamp wrap, the accel and ellipsoid fits on
-  synthetic data with known answers, the mounting fit (`cal mount`) on synthetic poses, and that `src/calibration_data.hpp` is exactly what the tool
+  synthetic data with known answers, the mounting fit (`cal mount`) on synthetic poses, the noise
+  analysis (`tools/noise.py`) on synthetic noise, the IMU agreement score (`tools/imu_compare.py`) on
+  synthetic attitudes with known offsets, and that `src/calibration_data.hpp` is exactly what the tool
   generates from `calibration/icm20948.json`.
 
 What stays untested off the board: the BSP (registers, DMA, interrupts), the FreeRTOS tasks and the

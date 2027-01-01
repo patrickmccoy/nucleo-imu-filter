@@ -142,6 +142,7 @@ have had no errors throughout, so the fault is at the ICM-20948 breakout itself.
 | About 80 minutes untouched | Data-ready pulses stopped altogether; the firmware waited for ever, and logging stopped with it |
 | First long still log | Delivered every 4th sample (141 Hz instead of 562 Hz) with about 2 bus errors a second for 20 minutes, until a 106-error burst restored the full rate. The LSM6DSOX, reading in the ICM-20948's bus windows, got only 275 of its 405 samples a second |
 | 30 s untouched, later | Bursts of 5–56 bus errors a second between clean stretches |
+| Phase 3 reference logs, held by the breadboard's edges | Dropped out in all four motion logs, for 10–41 % of the time and up to 15 s at once; the LSM6DSOX lost at most 1.2 %, in gaps of 10 ms or less |
 | After 3.7 hours running | The magnetometer reported 187 samples a second instead of 100: each sample arrived twice, 1.8 ms apart, the first with only X updated. A board reset, or a re-initialisation of the chip, restored 100 Hz |
 
 The pattern points to a header pin or joint that only just makes contact: it fails when the
@@ -213,7 +214,14 @@ uncalibrated, and its noise results are provisional.
    [ICM-20948 connection failures](#icm-20948-connection-failures)). The overnight log that
    followed was clean for 6.8 hours: the LSM6DSOX has 2.4–2.8 times less white noise and 3–8
    times better bias stability than the ICM-20948, while the AK09916 holds its field better over
-   hours than the LIS3MDL. The replays through the filters, once per IMU, are next.
+   hours than the LIS3MDL. The replays through the filters, once per IMU, go on
+   [imu-comparison.md](imu-comparison.md), from `tools/imu_compare.py` and a new set of reference
+   logs with both IMUs (`data/reference/phase3`), after calibrating the ICM-20948 and
+   recalibrating the LIS3MDL, whose hard-iron offset had moved. The ICM-20948 dropped out in every
+   motion log, so only the LSM6DSOX's motion results stand: tilt within 0.06° RMS after motion, a
+   ~90° turn measured as 89.0–89.5°, and lifts within 0.023 m RMS. Both gyros saturated at
+   ±500°/s in free motion, and the MEKF can lock out its magnetometer after fast motion; both are
+   follow-ups. The comparison is rerun on the replacement ICM-20948.
 7. **Decide how to use it.** For now the filters run on the LSM6DSOX and LIS3MDL
    (`fusion_task::kSource`), since the ICM-20948 drops off the bus when handled and its calibration
    is stale. The filters moved into their own task, so either IMU can feed them; a 10 s log

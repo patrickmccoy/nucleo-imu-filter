@@ -97,10 +97,12 @@ def build_replay():
     return out / "fusion-replay"
 
 
-def run_variant(replay, v, log, mag_norm):
-    out = BUILD / f"{log}_{v['key']}.csv"
+def run_variant(replay, v, log, mag_norm, stem=None):
+    """stem: the replay's input prefix (STEM_imu_cal.csv, ...); default BUILD/log."""
+    stem = Path(stem) if stem else BUILD / log
+    out = Path(f"{stem}_{v['key']}.csv")
     cmd = [str(replay), "--filter", v["filter"], "--mag-norm", f"{mag_norm:g}", *v["args"], "--out", str(out),
-           str(BUILD / log)]
+           str(stem)]
     r = subprocess.run(cmd, check=True, capture_output=True, text=True)
     m = re.search(r"host time per IMU update: (\d+) ns", r.stdout)
     return out, (int(m.group(1)) if m else None)
@@ -118,8 +120,8 @@ def fusion_version():
 # Scoring
 
 
-def read_imu(log):
-    a = np.loadtxt(BUILD / f"{log}_imu_cal.csv", delimiter=",", skiprows=1)
+def read_imu(log, path=None):
+    a = np.loadtxt(path or BUILD / f"{log}_imu_cal.csv", delimiter=",", skiprows=1)
     return a[:, 0].astype(np.int64), a[:, 1:4], a[:, 4:7]
 
 
@@ -167,8 +169,10 @@ def circ_mean(deg):
     return np.degrees(np.arctan2(np.sin(r).mean(), np.cos(r).mean()))
 
 
-def score(log, est):
-    t_us, accel, gyro = read_imu(log)
+def score(log, est, imu_csv=None):
+    """log picks the log-specific scores (ref_still, ref_yaw90); imu_csv: the IMU samples the filter
+    ran on (default the log's ICM-20948 samples in BUILD)."""
+    t_us, accel, gyro = read_imu(log, imu_csv)
     if len(t_us) != len(est["t"]) or np.any(t_us != est["t"]):
         sys.exit(f"{log}: filter output does not line up with the IMU samples")
     t = (t_us - t_us[0]) * 1e-6
@@ -231,23 +235,25 @@ def score(log, est):
 # Altitude
 
 
-def baro_height(log):
+def baro_height(log, path=None):
     """Barometer height above its first 0.5 s, hypsometric at the barometer's temperature."""
-    b = np.loadtxt(BUILD / f"{log}_baro.csv", delimiter=",", skiprows=1)
+    b = np.loadtxt(path or BUILD / f"{log}_baro.csv", delimiter=",", skiprows=1)
     t = b[:, 0] * 1e-6
     return t, 287.05 * (b[:, 2] + 273.15) / G * np.log(b[:25, 1].mean() / b[:, 1])
 
 
-def alt_series(replay, v, log, mag_norm):
-    """(t, height, vz or None, host ns per IMU update or None) for one altitude variant."""
+def alt_series(replay, v, log, mag_norm, stem=None):
+    """(t, height, vz or None, host ns per IMU update or None) for one altitude variant. stem: the
+    replay's input prefix (default BUILD/log)."""
+    stem = Path(stem) if stem else BUILD / log
     if "baro_avg_s" in v:
-        t, h = baro_height(log)
+        t, h = baro_height(log, f"{stem}_baro.csv")
         n = max(1, round(v["baro_avg_s"] * 49))
         hc = np.convolve(h, np.ones(n) / n)[: len(h)]  # causal: only past readings
         return t[n - 1:], hc[n - 1:], None, None
-    out = BUILD / f"{log}_{v['key']}_alt.csv"
+    out = Path(f"{stem}_{v['key']}_alt.csv")
     cmd = [str(replay), "--filter", v["filter"], "--mag-norm", f"{mag_norm:g}", "--alt", *v["args"],
-           "--out", str(BUILD / f"{log}_{v['key']}_att.csv"), "--alt-out", str(out), str(BUILD / log)]
+           "--out", f"{stem}_{v['key']}_att.csv", "--alt-out", str(out), str(stem)]
     r = subprocess.run(cmd, check=True, capture_output=True, text=True)
     m = re.search(r"altitude host time per IMU update: (\d+) ns", r.stdout)
     d = np.loadtxt(out, delimiter=",", skiprows=1, usecols=range(8))
@@ -266,7 +272,8 @@ def crossings(t, h, holds):
     return np.array(out)
 
 
-def alt_score(log, t, h, vz, smoothed=True):
+def alt_score(log, t, h, vz, smoothed=True, holds=None, baro_csv=None):
+    """holds: (hold windows, truth) for a log not in ALT_HOLDS; baro_csv: its barometer samples."""
     res = {"_t": t, "_h": h}
     if log == "ref_baro_still":
         m = t > 10.0
@@ -275,7 +282,7 @@ def alt_score(log, t, h, vz, smoothed=True):
         res["still"] = {"std_m": float(h[m].std()), "range_1s_m": float(np.ptp(sec)),
                         "vz_rms_mps": float(np.sqrt(np.mean(vz[(t > 10.0)] ** 2))) if vz is not None else None}
         return res
-    holds, truth = ALT_HOLDS[log]
+    holds, truth = holds or ALT_HOLDS[log]
     lv = np.array([h[(t >= a) & (t <= b)].mean() for a, b in holds])
     steps = np.abs(np.diff(lv))
     res["steps_m"] = [float(x) for x in steps]
@@ -283,7 +290,7 @@ def alt_score(log, t, h, vz, smoothed=True):
     res["step_rms_err_m"] = float(np.sqrt(np.mean((steps - truth) ** 2)))
     res["hold_std_m"] = float(np.mean([h[(t >= a) & (t <= b)].std() for a, b in holds]))
     # Lag: against the barometer through a centred (zero-lag) 1 s average.
-    tb, hb = baro_height(log)
+    tb, hb = baro_height(log, baro_csv)
     ref = np.convolve(hb, np.ones(49) / 49, mode="same")
     # Unsmoothed readings cross the midpoint on noise before the move: no lag for those.
     res["lag_ms"] = float(1e3 * np.mean(crossings(t, h, holds) - crossings(tb, ref, holds))) if smoothed else None

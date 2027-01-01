@@ -3,7 +3,7 @@
 How noisy and how stable the two IMUs are when nothing moves: the ICM-20948 and the
 LSM6DSOX (with their magnetometers, the AK09916 and the LIS3MDL), side by side. This is the first
 half of [phase 3](phase3-second-imu.md) step 6; the second half replays reference logs through the
-filters once per IMU, next to [filter-results.md](filter-results.md).
+filters once per IMU: [imu-comparison.md](imu-comparison.md).
 
 ## Method
 
