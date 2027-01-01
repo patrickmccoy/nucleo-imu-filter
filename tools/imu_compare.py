@@ -475,8 +475,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--no-docs", action="store_true", help="print the tables; don't touch docs/")
     ap.add_argument("--replay", help="use this fusion-replay instead of building one")
+    ap.add_argument("--fusion-src", help="build fusion-replay from this imu-fusion checkout instead of the "
+                    "submodule (to try library changes before they are committed)")
     ap.add_argument("--ref", help=f"read the logs and calibrations from this folder instead of {REF.relative_to(ROOT)}")
     args = ap.parse_args()
+    if args.fusion_src:
+        bench.FUSION_SRC = Path(args.fusion_src).expanduser().resolve()
     if args.ref:
         REF = Path(args.ref).resolve()
     missing = [lg for lg in ATT_LOGS if not (REF / f"{lg}.bin").exists()] + \

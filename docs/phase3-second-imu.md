@@ -219,9 +219,9 @@ uncalibrated, and its noise results are provisional.
    logs with both IMUs (`data/reference/phase3`), after calibrating the ICM-20948 and
    recalibrating the LIS3MDL, whose hard-iron offset had moved. The ICM-20948 dropped out in every
    motion log, so only the LSM6DSOX's motion results stand: tilt within 0.06° RMS after motion, a
-   ~90° turn measured as 89.0–89.5°, and lifts within 0.023 m RMS. Both gyros saturated at
-   ±500°/s in free motion, and the MEKF can lock out its magnetometer after fast motion; both are
-   follow-ups. The comparison is rerun on the replacement ICM-20948.
+   ~90° turn measured as 89.0–89.5°, and lifts within 0.025 m RMS. The MEKF locked itself out of
+   the magnetometer after fast motion; that is fixed in `imu-fusion`. Both gyros saturated at
+   ±500°/s in free motion, a follow-up. The comparison is rerun on the replacement ICM-20948.
 7. **Decide how to use it.** For now the filters run on the LSM6DSOX and LIS3MDL
    (`fusion_task::kSource`), since the ICM-20948 drops off the bus when handled and its calibration
    is stale. The filters moved into their own task, so either IMU can feed them; a 10 s log
