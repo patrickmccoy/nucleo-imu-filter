@@ -123,5 +123,25 @@ curves show. Lowering them trusts the gyro more and the accelerometer and magnet
 which helps during motion but slows recovery from a bad bias. Any change is checked on the
 reference logs with `tools/bench.py` before it goes on the board.
 
+## Gyro range
+
+Recorded at ±500°/s, then both IMUs were moved to a wider range after hand motion in the phase 3
+reference logs reached 750°/s and clipped ([imu-comparison.md](imu-comparison.md#findings)).
+Three 5-minute still logs, one per range, back to back on 2027-01-01 with the board untouched
+(`tools/noise.py --skip 20`), white noise on the forward / right / down axes:
+
+| Range | ICM-20948 (mdps/√Hz) | LSM6DSOX (mdps/√Hz) | ICM-20948 / LSM6DSOX step |
+| --- | --- | --- | --- |
+| ±500°/s | 7.69 / 7.05 / 7.88 | 2.93 / 2.62 / 2.61 | 15.3 / 17.5 mdps |
+| ±1000°/s | 7.55 / 6.84 / 7.95 | 2.86 / 2.66 / 2.71 | 30.5 / 35.0 mdps |
+| ±2000°/s | 8.66 / 7.76 / 8.18 | 5.06 / 4.19 / 2.80 | 61.0 / 70.0 mdps |
+
+±1000°/s costs nothing measurable on either chip; at ±2000°/s the LSM6DSOX's forward and right
+axes get up to 75 % noisier (its per-sample noise, 0.05°/s, is no longer much larger than the
+0.07°/s step) and the ICM-20948's about 10 %. The accelerometers and bias instability didn't
+change beyond the scatter of 5-minute logs. Both IMUs now run at ±1000°/s (the LSM6DSOX's reaches
+1146°/s), 1.3–1.5 times the fastest motion recorded. The overnight results above are at
+±500°/s.
+
 This comparison is at rest only. How the two IMUs do in motion, through the attitude and altitude
 filters, is the second half of step 6.

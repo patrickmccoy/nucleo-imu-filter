@@ -53,6 +53,10 @@ float norm(const std::array<float, 3>& v) { return std::sqrt(v[0] * v[0] + v[1] 
 constexpr bool kFastBus = true;
 constexpr bsp::i2c::Speed kI2cSpeed = kFastBus ? bsp::i2c::Speed::Fast400k : bsp::i2c::Speed::Standard100k;
 constexpr uint8_t kRateDivider = kFastBus ? 1 : 4;  // 562.5 Hz : 225 Hz
+// +-1000 deg/s: hand motion reached 750 deg/s and clipped at +-500 (docs/imu-comparison.md).
+// Measured at rest, +-1000 adds no gyro noise on either chip; +-2000 adds up to 75 % on the
+// LSM6DSOX (docs/imu-noise.md).
+constexpr auto kGyroRange = drivers::Icm20948::GyroRange::Dps1000;
 
 constexpr float kRadToDeg = 180.0f / 3.14159265358979f;
 constexpr uint32_t kStatsPeriodUs = 1'000'000;
@@ -198,8 +202,9 @@ void sensor_task(void*) {
     drivers::Icm20948 imu;
     drivers::Icm20948::Config cfg{};
     cfg.rate_divider = kRateDivider;
+    cfg.gyro_range = kGyroRange;
     init_until_ok(imu, cfg);
-    console::print("ICM-20948 ready at 0x%02X: %.1f Hz, +-4 g, +-500 dps, AK09916 at 100 Hz, I2C %lu kHz\n",
+    console::print("ICM-20948 ready at 0x%02X: %.1f Hz, +-4 g, +-1000 dps, AK09916 at 100 Hz, I2C %lu kHz\n",
                    cfg.address, d(imu.output_rate_hz()),
                    static_cast<unsigned long>(static_cast<uint32_t>(kI2cSpeed) / 1000));
     console::print("calibration: accel %s, mag %s (calibration_data.hpp)\n",

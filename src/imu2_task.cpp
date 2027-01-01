@@ -17,6 +17,10 @@
 namespace {
 
 TaskHandle_t g_task = nullptr;
+// +-1000 deg/s: hand motion reached 750 deg/s and clipped at +-500 (docs/imu-comparison.md).
+// Measured at rest, +-1000 adds no gyro noise on either chip; +-2000 adds up to 75 % on the
+// LSM6DSOX (docs/imu-noise.md).
+constexpr auto kGyroRange = drivers::Lsm6dsox::GyroRange::Dps1000;
 constexpr uint32_t kBitDataReady = 1U << 0;  // from the INT1 interrupt
 constexpr uint32_t kBitWindow = 1U << 1;     // from the sensor task: the bus is quiet now
 volatile uint32_t g_edge_us = 0;
@@ -150,7 +154,8 @@ void imu2_task(void*) {
     vTaskDelay(pdMS_TO_TICKS(500));  // let the sensor task bring up the bus and the ICM-20948 first
 
     drivers::Lsm6dsox imu;
-    const drivers::Lsm6dsox::Config cfg{};
+    drivers::Lsm6dsox::Config cfg{};
+    cfg.gyro_range = kGyroRange;
     if (!bsp::i2c::probe(cfg.address)) {
         console::print("LSM6DSOX: nothing at 0x%02X; second IMU off\n", cfg.address);
         vTaskDelete(nullptr);
@@ -159,7 +164,7 @@ void imu2_task(void*) {
     drivers::Lis3mdl mag;
     const auto mag_err = mag.init();
     const bool mag_ok = mag_err == drivers::Lis3mdl::Error::None;
-    console::print("LSM6DSOX ready at 0x%02X: %.0f Hz, +-4 g, +-500 dps, data-ready on INT1 (D6)\n", cfg.address,
+    console::print("LSM6DSOX ready at 0x%02X: %.0f Hz, +-4 g, +-1000 dps, data-ready on INT1 (D6)\n", cfg.address,
                    d(imu.output_rate_hz()));
     if (mag_ok) {
         console::print("LIS3MDL ready at 0x%02X: %.0f Hz, +-4 gauss, polled\n", mag.address(),

@@ -185,7 +185,7 @@ uncalibrated, and its noise results are provisional.
 ## Plan
 
 1. **Wire and scan.** Done: both chips answer at their addresses in the boot scan.
-2. **Drivers.** Done: LSM6DSOX at ±4 g, ±500°/s and 416 Hz nominal with pulsed data-ready on INT1;
+2. **Drivers.** Done: LSM6DSOX at ±4 g, ±500°/s (±1000°/s since step 7) and 416 Hz nominal with pulsed data-ready on INT1;
    LIS3MDL polled every 4th sample at 80 Hz, ultra-high-performance, ±4 gauss. Each with its own
    timestamps, error counters and health line, like the ICM-20948.
 3. **Logging.** Done: log format 7 adds Imu2, Mag2, Info2 and Stats2 frames (older logs still
@@ -221,7 +221,8 @@ uncalibrated, and its noise results are provisional.
    motion log, so only the LSM6DSOX's motion results stand: tilt within 0.06° RMS after motion, a
    ~90° turn measured as 89.0–89.5°, and lifts within 0.025 m RMS. The MEKF locked itself out of
    the magnetometer after fast motion; that is fixed in `imu-fusion`. Both gyros saturated at
-   ±500°/s in free motion, a follow-up. The comparison is rerun on the replacement ICM-20948.
+   ±500°/s in free motion; both now run at ±1000°/s, which measured no noisier at rest
+   ([imu-noise.md](imu-noise.md#gyro-range)). The comparison is rerun on the replacement ICM-20948.
 7. **Decide how to use it.** For now the filters run on the LSM6DSOX and LIS3MDL
    (`fusion_task::kSource`), since the ICM-20948 drops off the bus when handled and its calibration
    is stale. The filters moved into their own task, so either IMU can feed them; a 10 s log

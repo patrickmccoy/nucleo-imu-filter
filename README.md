@@ -118,7 +118,7 @@ always read 0. A marginal ICM-20948 contact produced such samples; the LSM6DSOX'
 a few at power-up.
 
 The second IMU has its own task: the LSM6DSOX at 416 Hz nominal (405 Hz on this chip's clock) on
-its INT1 interrupt, ±4 g and ±500°/s, and the LIS3MDL polled every 4th sample, 80 Hz, ±4 gauss.
+its INT1 interrupt, ±4 g and ±1000°/s, and the LIS3MDL polled every 4th sample, 80 Hz, ±4 gauss.
 Its samples are logged (`decode` writes `_imu2.csv` and `_mag2.csv`, in its chip axes) but not
 fused yet, and it prints an `imu2` reading and a `-- imu2` health line once a second. It reads only
 in a bus window: the ICM-20948 holds back its data-ready pulse while the bus carries traffic, even

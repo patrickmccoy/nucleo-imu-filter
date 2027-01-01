@@ -137,7 +137,8 @@ From the first set of phase 3 reference logs, recorded 2027-01-01.
 - **Both gyros saturated.** Both run at ±500°/s, and the free motion reached 750°/s: the ICM-20948
   clipped at 500°/s on 154 samples, the LSM6DSOX (whose ±500 range reaches 573°/s) on 51. Clipped
   samples lose rotation, which shows as a heading error until the magnetometer pulls it back. Hand
-  motion can use ±1000°/s or more; whether the wider range costs noise is worth measuring first.
+  motion can use ±1000°/s or more. Both now run at ±1000°/s, which measured no noisier at rest
+  ([imu-noise.md](imu-noise.md#gyro-range)); these logs were recorded at ±500°/s.
 - **The MEKF locked itself out of the magnetometer; fixed in `imu-fusion`.** In the first run of
   these logs, fast turns pushed the LSM6DSOX's MEKF heading 60–110° from Mahony's on the same
   samples, and its innovation gate then rejected the magnetometer as too far off. Two causes:
