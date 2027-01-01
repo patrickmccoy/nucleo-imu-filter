@@ -19,6 +19,9 @@ Build phases, each with photos, its as-built wiring and results:
    ICM-20948, and how the firmware copes with the ICM-20948 breakout's failing connection.
    **Current build.**
 
+Next: [plan for phases 4-10](docs/plan-h723-f303k8.md), a NUCLEO-H723ZG fusion hub and two
+NUCLEO-F303K8 sensor nodes on a CAN bus, with time synchronization and fault detection.
+
 ## Toolchain setup (macOS)
 
 ```sh
