@@ -210,7 +210,10 @@ uncalibrated, and its noise results are provisional.
    [filter-results.md](filter-results.md). The noise half has its page,
    [imu-noise.md](imu-noise.md), and `tools/noise.py`. The first attempt at its long still log
    was spoiled by the ICM-20948's connection (see
-   [ICM-20948 connection failures](#icm-20948-connection-failures)); an overnight log is next.
+   [ICM-20948 connection failures](#icm-20948-connection-failures)). The overnight log that
+   followed was clean for 6.8 hours: the LSM6DSOX has 2.4–2.8 times less white noise and 3–8
+   times better bias stability than the ICM-20948, while the AK09916 holds its field better over
+   hours than the LIS3MDL. The replays through the filters, once per IMU, are next.
 7. **Decide how to use it.** For now the filters run on the LSM6DSOX and LIS3MDL
    (`fusion_task::kSource`), since the ICM-20948 drops off the bus when handled and its calibration
    is stale. The filters moved into their own task, so either IMU can feed them; a 10 s log

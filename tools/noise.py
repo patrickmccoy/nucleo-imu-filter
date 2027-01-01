@@ -359,9 +359,11 @@ def plots(res):
         axs[j].set_ylabel(f"{AXES[j]} gyro\n(mdps from mean)")
     axs[3].set_ylabel("chip temperature (°C)")
     axs[3].set_xlabel("time (h)")
-    axs[0].legend(loc="upper right")
+    # The legend sits on the title row, clear of the data (the curves fill every panel's corners).
+    handles, labels = axs[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper right", ncol=len(imus), bbox_to_anchor=(0.99, 0.995))
     fig.suptitle("Gyro bias and chip temperature, 60 s averages", x=0.01, ha="left", fontsize=11, color="#191919")
-    fig.tight_layout()
+    fig.tight_layout(rect=(0, 0, 1, 0.98))
     path = IMG / "noise_bias_temp.png"
     fig.savefig(path, dpi=150)
     plt.close(fig)
